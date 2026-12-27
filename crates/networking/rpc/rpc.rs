@@ -987,6 +987,21 @@ pub struct RpcApiContext {
     pub result_cache: Arc<crate::RpcResultCache>,
     /// Pool engine behind `quote_*` (`None` unless `--quote.pairs` is set).
     pub quotes: Quotes,
+    /// Optional downstream custom JSON-RPC interceptor / namespace handler (e.g. `ethrex-bsc`).
+    pub custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
+}
+
+/// Extension hook allowing downstream clients (such as `ethrex-bsc`) to intercept, enrich,
+/// or add custom JSON-RPC namespaces (`parlia_*`, `miner_*`, BSC `eth_*` extensions, etc.)
+/// before built-in dispatch.
+pub trait CustomRpcHandler: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        req: &'a RpcRequest,
+        context: &'a RpcApiContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>,
+    >;
 }
 
 /// The pool engine behind `quote_*`, if `--quote.pairs` is set.
@@ -1700,6 +1715,59 @@ pub async fn bind_api(
         quotes,
         ipc,
         None,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`bind_api`] with an optional downstream [`CustomRpcHandler`].
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_api_with_custom_handler(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    quotes: Quotes,
+    ipc: Option<IpcListener>,
+    custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
+) -> Result<BoundRpc, RpcStartupError> {
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        quotes,
+        ipc,
+        None,
+        custom_rpc_handler,
     )
     .await
 }
@@ -1752,6 +1820,7 @@ pub async fn bind_api_with_listeners(
         quotes,
         ipc,
         Some((prebound.http, prebound.authrpc, prebound.ws)),
+        None,
     )
     .await
 }
@@ -1779,6 +1848,7 @@ async fn bind_api_inner(
     quotes: Quotes,
     ipc: Option<IpcListener>,
     prebound_tcp: Option<(TcpListener, TcpListener, Option<TcpListener>)>,
+    custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
 ) -> Result<BoundRpc, RpcStartupError> {
     // Subscriptions are served on WebSocket and IPC connections alike. Without a
     // WebSocket server, IPC alone gets a manager of its own; the address it is filed
@@ -1821,6 +1891,7 @@ async fn bind_api_inner(
         log_query_limits,
         result_cache: Default::default(),
         quotes,
+        custom_rpc_handler,
     };
 
     // Periodically clean up the active filters for the filters endpoints.
@@ -2354,6 +2425,12 @@ pub struct BoundRpc {
 }
 
 impl BoundRpc {
+    /// Returns the actual bound local socket address of the HTTP RPC listener (useful when bound
+    /// to an ephemeral `:0` port).
+    pub fn http_local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.http.0.local_addr()
+    }
+
     /// Returns the actual bound local socket address of the Auth-RPC listener (useful when bound
     /// to an ephemeral `:0` port).
     pub fn authrpc_local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -4756,6 +4833,31 @@ fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcName
 /// with the methods polled most often answered from memory and the large results
 /// serialized once, straight into the response.
 pub(crate) async fn dispatch_public_request(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    if let Some(custom) = &context.custom_rpc_handler
+        && let Some(res) = custom.handle(req, context).await
+    {
+        return res.map(RpcOutput::Value);
+    }
+    dispatch_builtin_public_request(req, context).await
+}
+
+/// Dispatches `req` through the built-in public JSON-RPC router and materializes its result
+/// as a [`serde_json::Value`], allowing a [`CustomRpcHandler`] to delegate to built-in
+/// handlers and enrich their JSON payloads (e.g. adding `milliTimestamp` or `protocols.bsc`).
+pub async fn dispatch_builtin_request_value(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<Value, RpcErr> {
+    match dispatch_builtin_public_request(req, context).await? {
+        RpcOutput::Value(val) => Ok(val),
+        RpcOutput::Raw(raw) => serde_json::from_slice(&raw).map_err(RpcErr::from),
+    }
+}
+
+async fn dispatch_builtin_public_request(
     req: &RpcRequest,
     context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {

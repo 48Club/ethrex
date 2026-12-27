@@ -470,12 +470,46 @@ impl ChainConfig {
         self.istanbul_block.is_some_and(|num| num <= block_number)
     }
 
+    pub fn is_muir_glacier_activated(&self, block_number: BlockNumber) -> bool {
+        self.muir_glacier_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_berlin_activated(&self, block_number: BlockNumber) -> bool {
+        self.berlin_block.is_some_and(|num| num <= block_number)
+    }
+
     pub fn is_london_activated(&self, block_number: BlockNumber) -> bool {
         self.london_block.is_some_and(|num| num <= block_number)
     }
 
+    pub fn is_petersburg_activated(&self, block_number: BlockNumber) -> bool {
+        self.petersburg_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_constantinople_activated(&self, block_number: BlockNumber) -> bool {
+        self.constantinople_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_byzantium_activated(&self, block_number: BlockNumber) -> bool {
+        self.byzantium_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_eip158_activated(&self, block_number: BlockNumber) -> bool {
+        self.eip158_block.is_some_and(|num| num <= block_number)
+    }
+
     pub fn is_eip155_activated(&self, block_number: BlockNumber) -> bool {
         self.eip155_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_eip150_activated(&self, block_number: BlockNumber) -> bool {
+        self.eip150_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_homestead_activated(&self, block_number: BlockNumber) -> bool {
+        self.homestead_block.is_some_and(|num| num <= block_number)
     }
 
     pub fn display_config(&self) -> String {
@@ -585,6 +619,65 @@ impl ChainConfig {
 
     pub fn fork(&self, block_timestamp: u64) -> Fork {
         self.get_fork(block_timestamp)
+    }
+
+    /// Resolves the active Ethereum [`Fork`] taking BOTH `block_number` and `block_timestamp`
+    /// into account. Needed by PoSA / non-Merge chains (e.g. BNB Smart Chain) whose pre-Shanghai
+    /// blocks run under Istanbul / Berlin / London rules activated by block number.
+    pub fn fork_at(&self, block_number: BlockNumber, block_timestamp: u64) -> Fork {
+        let post_london_allowed = !self.london_block.is_some_and(|b| block_number < b);
+        if post_london_allowed
+            && (self.is_shanghai_activated(block_timestamp)
+                || self.is_cancun_activated(block_timestamp)
+                || self.is_prague_activated(block_timestamp)
+                || self.is_osaka_activated(block_timestamp)
+                || self.is_amsterdam_activated(block_timestamp)
+                || self.is_hegota_activated(block_timestamp)
+                || self.is_lstar_activated(block_timestamp))
+        {
+            return self.get_fork(block_timestamp);
+        }
+        let has_any_block_fork = self.homestead_block.is_some()
+            || self.eip150_block.is_some()
+            || self.eip155_block.is_some()
+            || self.eip158_block.is_some()
+            || self.byzantium_block.is_some()
+            || self.constantinople_block.is_some()
+            || self.petersburg_block.is_some()
+            || self.istanbul_block.is_some()
+            || self.muir_glacier_block.is_some()
+            || self.berlin_block.is_some()
+            || self.london_block.is_some();
+        if !has_any_block_fork
+            || self.terminal_total_difficulty_passed
+            || self
+                .merge_netsplit_block
+                .is_some_and(|num| num <= block_number)
+        {
+            Fork::Paris
+        } else if self.is_london_activated(block_number) {
+            Fork::London
+        } else if self.is_berlin_activated(block_number) {
+            Fork::Berlin
+        } else if self.is_muir_glacier_activated(block_number) {
+            Fork::MuirGlacier
+        } else if self.is_istanbul_activated(block_number) {
+            Fork::Istanbul
+        } else if self.is_petersburg_activated(block_number) {
+            Fork::Petersburg
+        } else if self.is_constantinople_activated(block_number) {
+            Fork::Constantinople
+        } else if self.is_byzantium_activated(block_number) {
+            Fork::Byzantium
+        } else if self.is_eip158_activated(block_number) {
+            Fork::SpuriousDragon
+        } else if self.is_eip150_activated(block_number) {
+            Fork::Tangerine
+        } else if self.is_homestead_activated(block_number) {
+            Fork::Homestead
+        } else {
+            Fork::Frontier
+        }
     }
 
     pub fn next_fork(&self, block_timestamp: u64) -> Option<Fork> {
@@ -747,10 +840,12 @@ impl Genesis {
     }
 
     fn get_block_header(&self) -> BlockHeader {
+        let london_at_genesis = !self.config.london_block.is_some_and(|b| b > 0);
         let mut blob_gas_used: Option<u64> = None;
         let mut excess_blob_gas: Option<u64> = None;
 
-        if let Some(cancun_time) = self.config.cancun_time
+        if london_at_genesis
+            && let Some(cancun_time) = self.config.cancun_time
             && cancun_time <= self.timestamp
         {
             blob_gas_used = Some(self.blob_gas_used.unwrap_or(0));
@@ -762,32 +857,25 @@ impl Genesis {
                 .then_some(INITIAL_BASE_FEE)
         });
 
-        let withdrawals_root = self
-            .config
-            .is_shanghai_activated(self.timestamp)
-            .then_some(compute_withdrawals_root(&[], &NativeCrypto));
+        let withdrawals_root = (london_at_genesis
+            && self.config.is_shanghai_activated(self.timestamp))
+        .then_some(compute_withdrawals_root(&[], &NativeCrypto));
 
-        let parent_beacon_block_root = self
-            .config
-            .is_cancun_activated(self.timestamp)
-            .then_some(H256::zero());
+        let parent_beacon_block_root = (london_at_genesis
+            && self.config.is_cancun_activated(self.timestamp))
+        .then_some(H256::zero());
 
-        let requests_hash = self
-            .config
-            .is_prague_activated(self.timestamp)
+        let requests_hash = (london_at_genesis && self.config.is_prague_activated(self.timestamp))
             .then_some(self.requests_hash.unwrap_or(*DEFAULT_REQUESTS_HASH));
 
-        let block_access_list_hash = self
-            .config
-            .is_amsterdam_activated(self.timestamp)
-            .then_some(
-                self.block_access_list_hash
-                    .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH),
-            );
+        let block_access_list_hash = (london_at_genesis
+            && self.config.is_amsterdam_activated(self.timestamp))
+        .then_some(
+            self.block_access_list_hash
+                .unwrap_or(*EMPTY_BLOCK_ACCESS_LIST_HASH),
+        );
 
-        let slot_number = self
-            .config
-            .is_amsterdam_activated(self.timestamp)
+        let slot_number = (london_at_genesis && self.config.is_amsterdam_activated(self.timestamp))
             .then_some(self.slot_number.unwrap_or(0));
 
         BlockHeader {

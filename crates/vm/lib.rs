@@ -24,7 +24,8 @@ pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::basic_block;
 /// Allocator-rounded retained heap size estimators shared with stateless witness accounting.
 pub use ethrex_levm::db::{
-    alloc_size_bound, bytes_heap_bytes, code_heap_bytes, hash_map_table_bytes,
+    alloc_size_bound, bytes_heap_bytes, code_heap_bytes, gen_db::GeneralizedDatabase,
+    hash_map_table_bytes,
 };
 
 /// Returns `true` when LEVM selects `run_dispatch_tco` (with the 7 in-place TCO fusions)
@@ -50,7 +51,8 @@ pub use ethrex_levm::errors::TxValidationError;
 pub use ethrex_levm::errors::{ExecutionReport, TxResult};
 pub use ethrex_levm::errors::{InternalError, PrecompileError, VMError};
 pub use ethrex_levm::precompiles::{
-    EXECUTE, PRECOMPILES, PrecompileCache, PrecompileMoves, is_precompile, precompiles_for_fork,
+    CustomPrecompiles, EXECUTE, PRECOMPILES, PrecompileCache, PrecompileMoves, is_precompile,
+    precompiles_for_fork,
 };
 /// EIP-8037 intrinsic gas split `(regular, state)` for a transaction.
 /// Re-exported for mempool / payload-builder use.

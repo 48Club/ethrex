@@ -32,10 +32,18 @@ impl<'a> VM<'a> {
                     return Err(error);
                 }
 
+                let gas_used = if error.is_revert_opcode() {
+                    gas_limit
+                        .checked_sub(gas_remaining)
+                        .ok_or(InternalError::Underflow)?
+                } else {
+                    gas_limit
+                };
+
                 Ok(ContextResult {
                     result: TxResult::Revert(error),
-                    gas_used: gas_limit,
-                    gas_spent: gas_limit, // Will be updated in finalize_execution
+                    gas_used,
+                    gas_spent: gas_used, // Will be updated in finalize_execution
                     output: ReturnData::default(),
                 })
             }

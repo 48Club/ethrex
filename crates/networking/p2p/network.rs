@@ -9,8 +9,9 @@ use crate::{
     peer_table::{PeerData, PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         connection::server::{PeerConnBroadcastSender, PeerConnection},
-        message::Message,
-        p2p::SUPPORTED_SNAP_CAPABILITIES,
+        eth::blocks::{NewBlockHashes, NewBlockMessage},
+        message::{BscSubprotocolMessage, Message},
+        p2p::{Capability, SUPPORTED_SNAP_CAPABILITIES},
     },
     snap::telemetry::{SNAP_TELEMETRY, SnapTelemetrySnapshot},
     tx_broadcaster::{TxBroadcaster, TxBroadcasterError},
@@ -23,9 +24,9 @@ use ethrex_storage::Store;
 use secp256k1::SecretKey;
 use spawned_concurrency::tasks::ActorRef;
 use std::{
-    io,
+    fmt, io,
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, atomic::Ordering},
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
@@ -34,6 +35,83 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info};
 
 pub const MAX_MESSAGES_TO_BROADCAST: usize = 100000;
+
+/// Extension hooks allowing downstream chains (such as `ethrex-bsc`) to customize RLPx
+/// capability negotiation (`eth/68`, `bsc/1`, `bsc/2`), BSC `UpgradeStatus` handshakes,
+/// EVN transaction broadcast suppression, and incoming `NewBlock`/`NewBlockHashes`/`bsc/*`
+/// packet handling without duplicating the `ethrex-p2p` transport stack.
+pub trait P2PChainHooks: fmt::Debug + Send + Sync {
+    /// Overrides the `eth/*` capabilities offered and accepted in `Hello`. `None` uses the
+    /// standard `SUPPORTED_ETH_CAPABILITIES`.
+    fn supported_eth_capabilities(&self) -> Option<Vec<Capability>> {
+        None
+    }
+
+    /// Additional capabilities (such as `bsc/1` and `bsc/2`) offered in `Hello`.
+    fn supported_extra_capabilities(&self) -> Vec<Capability> {
+        Vec::new()
+    }
+
+    /// Whether the `eth/68` handshake must exchange `UpgradeStatus` (`0x0b`) immediately
+    /// after `Status`.
+    fn requires_eth_upgrade_status(&self) -> bool {
+        false
+    }
+
+    /// Value of `disable_peer_tx_broadcast` sent in our outbound `UpgradeStatus` (`0x0b`).
+    fn local_disable_peer_tx_broadcast(&self, _peer_id: H256) -> bool {
+        false
+    }
+
+    /// Called when a peer's `UpgradeStatus` (`0x0b`) is received.
+    fn on_peer_upgrade_status(&self, _peer_id: H256, _disable_peer_tx_broadcast: bool) {}
+
+    /// Whether mempool transactions/hashes may be broadcast to `peer_id`.
+    fn should_broadcast_txs_to_peer(&self, _peer_id: H256) -> bool {
+        true
+    }
+
+    /// Called once a peer finishes capability initialization and registers in the peer table.
+    fn on_peer_connected(
+        &self,
+        _peer_id: H256,
+        _node: Node,
+        _connection: PeerConnection,
+        _negotiated_bsc: Option<Capability>,
+        _negotiated_eth: Option<Capability>,
+    ) {
+    }
+
+    /// Called when an established peer disconnects.
+    fn on_peer_disconnected(&self, _peer_id: H256) {}
+
+    /// Handles an incoming `bsc/1` or `bsc/2` message.
+    fn on_bsc_message(
+        &self,
+        _peer_id: H256,
+        _connection: Option<PeerConnection>,
+        _msg: BscSubprotocolMessage,
+    ) {
+    }
+
+    /// Handles an incoming `eth/68` `NewBlock` (`0x07`) broadcast.
+    fn on_new_block(
+        &self,
+        _peer_id: H256,
+        _connection: Option<PeerConnection>,
+        _msg: NewBlockMessage,
+    ) {
+    }
+
+    /// Handles an incoming `eth/68` `NewBlockHashes` (`0x01`) announcement.
+    fn on_new_block_hashes(
+        &self,
+        _peer_id: H256,
+        _connection: Option<PeerConnection>,
+        _msg: NewBlockHashes,
+    ) {
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct P2PContext {
@@ -77,6 +155,8 @@ pub struct P2PContext {
     /// How far [`start_network`] and [`Self::stop_discovery`] have got. Shared by every clone
     /// of the context, so the clone a caller kept can stop the discovery another one started.
     pub(crate) discovery: Arc<Mutex<DiscoveryLifecycle>>,
+    /// Optional downstream chain P2P hooks (e.g. `ethrex-bsc`).
+    pub chain_hooks: Arc<RwLock<Option<Arc<dyn P2PChainHooks>>>>,
 }
 
 /// The life of the one discovery server a [`P2PContext`] runs.
@@ -218,10 +298,13 @@ impl P2PContext {
             Arc<Message>,
         )>(MAX_MESSAGES_TO_BROADCAST);
 
-        let tx_broadcaster = TxBroadcaster::spawn(
+        let chain_hooks: Arc<RwLock<Option<Arc<dyn P2PChainHooks>>>> = Arc::new(RwLock::new(None));
+
+        let tx_broadcaster = TxBroadcaster::spawn_with_hooks(
             peer_table.clone(),
             blockchain.clone(),
             tx_broadcasting_time_interval,
+            Arc::clone(&chain_hooks),
         )
         .inspect_err(|e| {
             error!("Failed to start Tx Broadcaster: {e}");
@@ -259,7 +342,18 @@ impl P2PContext {
             ),
             shutdown: CancellationToken::new(),
             discovery: Arc::default(),
+            chain_hooks,
         })
+    }
+
+    pub fn set_chain_hooks(&self, hooks: Arc<dyn P2PChainHooks>) {
+        if let Ok(mut guard) = self.chain_hooks.write() {
+            *guard = Some(hooks);
+        }
+    }
+
+    pub fn get_chain_hooks(&self) -> Option<Arc<dyn P2PChainHooks>> {
+        self.chain_hooks.read().ok().and_then(|g| g.clone())
     }
 
     /// Closes snap serving, ETH serving, `GetCells` serving, and regular P2P transaction

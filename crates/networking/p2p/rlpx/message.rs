@@ -8,7 +8,10 @@ use crate::rlpx::snap::{
 };
 
 use super::eth::block_access_lists::{BlockAccessLists, GetBlockAccessLists};
-use super::eth::blocks::{BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders};
+use super::eth::blocks::{
+    BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders, NewBlockHashes, NewBlockMessage,
+    UpgradeStatus,
+};
 use super::eth::cells::{Cells, GetCells};
 use super::eth::eth72::status::StatusMessage72;
 use super::eth::eth72::transactions::{NewPooledTransactionHashes72, PooledTransactions72};
@@ -26,7 +29,7 @@ use super::l2::messages::{BatchSealed, L2Message, NewBlock};
 #[cfg(feature = "l2")]
 use super::l2::{self, messages};
 use super::p2p::{DisconnectMessage, HelloMessage, PingMessage, PongMessage};
-use super::utils::snappy_decompress_prefix;
+use super::utils::{snappy_compress, snappy_decompress, snappy_decompress_prefix};
 
 use ethrex_rlp::decode::RLPDecode as _;
 use ethrex_rlp::encode::RLPEncode;
@@ -70,6 +73,45 @@ pub enum SnapCapVersion {
     V2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BscCapVersion {
+    V1,
+    V2,
+}
+
+impl BscCapVersion {
+    pub const fn message_count(self) -> u8 {
+        match self {
+            BscCapVersion::V1 => 2,
+            BscCapVersion::V2 => 4,
+        }
+    }
+}
+
+/// Snappy-compressed RLPx subprotocol packet for `"bsc/1"` (`0x00..=0x01`) or
+/// `"bsc/2"` (`0x00..=0x03`). `payload` holds the decompressed RLP payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BscSubprotocolMessage {
+    pub code: u8,
+    pub payload: bytes::Bytes,
+}
+
+impl BscSubprotocolMessage {
+    pub fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        let compressed = snappy_compress(self.payload.to_vec())?;
+        buf.put_slice(&compressed);
+        Ok(())
+    }
+
+    pub fn decode(code: u8, msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
+        let decompressed = snappy_decompress(msg_data)?;
+        Ok(Self {
+            code,
+            payload: bytes::Bytes::from(decompressed),
+        })
+    }
+}
+
 impl SnapCapVersion {
     /// Returns true if `code` (offset-relative) is valid on this snap version.
     pub const fn is_valid_code(self, code: u8) -> bool {
@@ -103,6 +145,39 @@ impl EthCapVersion {
             EthCapVersion::V71 => BASED_CAPABILITY_OFFSET_ETH_71,
             EthCapVersion::V72 => BASED_CAPABILITY_OFFSET_ETH_72,
         }
+    }
+
+    /// `"bsc"` sorts alphabetically before `"eth"` and `"snap"`, so when negotiated it
+    /// occupies `[0x10, 0x10 + bsc.message_count())` and shifts `eth`/`snap`/`based` up.
+    pub const fn bsc_capability_offset(&self) -> u8 {
+        ETH_CAPABILITY_OFFSET
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub const fn eth_capability_offset_with_bsc(&self, bsc: Option<BscCapVersion>) -> u8 {
+        let shift = match bsc {
+            Some(ver) => ver.message_count(),
+            None => 0,
+        };
+        self.eth_capability_offset() + shift
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub const fn snap_capability_offset_with_bsc(&self, bsc: Option<BscCapVersion>) -> u8 {
+        let shift = match bsc {
+            Some(ver) => ver.message_count(),
+            None => 0,
+        };
+        self.snap_capability_offset() + shift
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub const fn based_capability_offset_with_bsc(&self, bsc: Option<BscCapVersion>) -> u8 {
+        let shift = match bsc {
+            Some(ver) => ver.message_count(),
+            None => 0,
+        };
+        self.based_capability_offset() + shift
     }
 }
 
@@ -148,6 +223,11 @@ pub enum Message {
     BlockRangeUpdate(BlockRangeUpdate),
     GetBlockAccessLists(GetBlockAccessLists),
     BlockAccessLists(BlockAccessLists),
+    NewBlockHashes(NewBlockHashes),
+    NewBlock(Box<NewBlockMessage>),
+    UpgradeStatus(UpgradeStatus),
+    // bsc capability
+    BscSubprotocol(BscSubprotocolMessage),
     // snap capability
     // https://github.com/ethereum/devp2p/blob/master/caps/snap.md
     GetAccountRange(GetAccountRange),
@@ -173,85 +253,75 @@ pub(crate) enum ExpectedResponseKind {
 }
 
 impl Message {
-    #[allow(clippy::arithmetic_side_effects)]
     pub const fn code(&self, eth_version: EthCapVersion) -> u8 {
+        self.code_with_bsc(eth_version, None)
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub const fn code_with_bsc(
+        &self,
+        eth_version: EthCapVersion,
+        bsc_version: Option<BscCapVersion>,
+    ) -> u8 {
+        let eth_off = eth_version.eth_capability_offset_with_bsc(bsc_version);
+        let snap_off = eth_version.snap_capability_offset_with_bsc(bsc_version);
         match self {
             Message::Hello(_) => HelloMessage::CODE,
             Message::Disconnect(_) => DisconnectMessage::CODE,
             Message::Ping(_) => PingMessage::CODE,
             Message::Pong(_) => PongMessage::CODE,
 
+            // bsc capability (alphabetically before eth)
+            Message::BscSubprotocol(msg) => eth_version.bsc_capability_offset() + msg.code,
+
             // eth capability
-            Message::Status68(_) => eth_version.eth_capability_offset() + StatusMessage68::CODE,
-            Message::Status69(_) => eth_version.eth_capability_offset() + StatusMessage69::CODE,
-            Message::Status70(_) => eth_version.eth_capability_offset() + StatusMessage70::CODE,
-            Message::Status71(_) => eth_version.eth_capability_offset() + StatusMessage71::CODE,
-            Message::Status72(_) => eth_version.eth_capability_offset() + StatusMessage72::CODE,
-            Message::Transactions(_) => eth_version.eth_capability_offset() + Transactions::CODE,
-            Message::GetBlockHeaders(_) => {
-                eth_version.eth_capability_offset() + GetBlockHeaders::CODE
-            }
-            Message::BlockHeaders(_) => eth_version.eth_capability_offset() + BlockHeaders::CODE,
-            Message::GetBlockBodies(_) => {
-                eth_version.eth_capability_offset() + GetBlockBodies::CODE
-            }
-            Message::BlockBodies(_) => eth_version.eth_capability_offset() + BlockBodies::CODE,
-            Message::NewPooledTransactionHashes(_) => {
-                eth_version.eth_capability_offset() + NewPooledTransactionHashes::CODE
-            }
-            Message::GetPooledTransactions(_) => {
-                eth_version.eth_capability_offset() + GetPooledTransactions::CODE
-            }
-            Message::PooledTransactions(_) => {
-                eth_version.eth_capability_offset() + PooledTransactions::CODE
-            }
+            Message::Status68(_) => eth_off + StatusMessage68::CODE,
+            Message::Status69(_) => eth_off + StatusMessage69::CODE,
+            Message::Status70(_) => eth_off + StatusMessage70::CODE,
+            Message::Status71(_) => eth_off + StatusMessage71::CODE,
+            Message::Status72(_) => eth_off + StatusMessage72::CODE,
+            Message::NewBlockHashes(_) => eth_off + NewBlockHashes::CODE,
+            Message::Transactions(_) => eth_off + Transactions::CODE,
+            Message::GetBlockHeaders(_) => eth_off + GetBlockHeaders::CODE,
+            Message::BlockHeaders(_) => eth_off + BlockHeaders::CODE,
+            Message::GetBlockBodies(_) => eth_off + GetBlockBodies::CODE,
+            Message::BlockBodies(_) => eth_off + BlockBodies::CODE,
+            Message::NewBlock(_) => eth_off + NewBlockMessage::CODE,
+            Message::NewPooledTransactionHashes(_) => eth_off + NewPooledTransactionHashes::CODE,
+            Message::GetPooledTransactions(_) => eth_off + GetPooledTransactions::CODE,
+            Message::PooledTransactions(_) => eth_off + PooledTransactions::CODE,
+            Message::UpgradeStatus(_) => eth_off + UpgradeStatus::CODE,
             Message::NewPooledTransactionHashes72(_) => {
-                eth_version.eth_capability_offset() + NewPooledTransactionHashes72::CODE
+                eth_off + NewPooledTransactionHashes72::CODE
             }
-            Message::PooledTransactions72(_) => {
-                eth_version.eth_capability_offset() + PooledTransactions72::CODE
-            }
-            Message::GetCells(_) => eth_version.eth_capability_offset() + GetCells::CODE,
-            Message::Cells(_) => eth_version.eth_capability_offset() + Cells::CODE,
-            Message::GetReceipts68(_) => eth_version.eth_capability_offset() + GetReceipts68::CODE,
-            Message::GetReceipts69(_) => eth_version.eth_capability_offset() + GetReceipts69::CODE,
-            Message::GetReceipts70(_) => eth_version.eth_capability_offset() + GetReceipts70::CODE,
-            Message::Receipts68(_) => eth_version.eth_capability_offset() + Receipts68::CODE,
-            Message::Receipts69(_) => eth_version.eth_capability_offset() + Receipts69::CODE,
-            Message::Receipts70(_) => eth_version.eth_capability_offset() + Receipts70::CODE,
-            Message::BlockRangeUpdate(_) => {
-                eth_version.eth_capability_offset() + BlockRangeUpdate::CODE
-            }
-            Message::GetBlockAccessLists(_) => {
-                eth_version.eth_capability_offset() + GetBlockAccessLists::CODE
-            }
-            Message::BlockAccessLists(_) => {
-                eth_version.eth_capability_offset() + BlockAccessLists::CODE
-            }
+            Message::PooledTransactions72(_) => eth_off + PooledTransactions72::CODE,
+            Message::GetCells(_) => eth_off + GetCells::CODE,
+            Message::Cells(_) => eth_off + Cells::CODE,
+            Message::GetReceipts68(_) => eth_off + GetReceipts68::CODE,
+            Message::GetReceipts69(_) => eth_off + GetReceipts69::CODE,
+            Message::GetReceipts70(_) => eth_off + GetReceipts70::CODE,
+            Message::Receipts68(_) => eth_off + Receipts68::CODE,
+            Message::Receipts69(_) => eth_off + Receipts69::CODE,
+            Message::Receipts70(_) => eth_off + Receipts70::CODE,
+            Message::BlockRangeUpdate(_) => eth_off + BlockRangeUpdate::CODE,
+            Message::GetBlockAccessLists(_) => eth_off + GetBlockAccessLists::CODE,
+            Message::BlockAccessLists(_) => eth_off + BlockAccessLists::CODE,
             // snap capability
-            Message::GetAccountRange(_) => {
-                eth_version.snap_capability_offset() + GetAccountRange::CODE
-            }
-            Message::AccountRange(_) => eth_version.snap_capability_offset() + AccountRange::CODE,
-            Message::GetStorageRanges(_) => {
-                eth_version.snap_capability_offset() + GetStorageRanges::CODE
-            }
-            Message::StorageRanges(_) => eth_version.snap_capability_offset() + StorageRanges::CODE,
-            Message::GetByteCodes(_) => eth_version.snap_capability_offset() + GetByteCodes::CODE,
-            Message::ByteCodes(_) => eth_version.snap_capability_offset() + ByteCodes::CODE,
-            Message::GetTrieNodes(_) => eth_version.snap_capability_offset() + GetTrieNodes::CODE,
-            Message::TrieNodes(_) => eth_version.snap_capability_offset() + TrieNodes::CODE,
-            Message::Snap2GetBlockAccessLists(_) => {
-                eth_version.snap_capability_offset() + Snap2GetBlockAccessLists::CODE
-            }
-            Message::Snap2BlockAccessLists(_) => {
-                eth_version.snap_capability_offset() + Snap2BlockAccessLists::CODE
-            }
+            Message::GetAccountRange(_) => snap_off + GetAccountRange::CODE,
+            Message::AccountRange(_) => snap_off + AccountRange::CODE,
+            Message::GetStorageRanges(_) => snap_off + GetStorageRanges::CODE,
+            Message::StorageRanges(_) => snap_off + StorageRanges::CODE,
+            Message::GetByteCodes(_) => snap_off + GetByteCodes::CODE,
+            Message::ByteCodes(_) => snap_off + ByteCodes::CODE,
+            Message::GetTrieNodes(_) => snap_off + GetTrieNodes::CODE,
+            Message::TrieNodes(_) => snap_off + TrieNodes::CODE,
+            Message::Snap2GetBlockAccessLists(_) => snap_off + Snap2GetBlockAccessLists::CODE,
+            Message::Snap2BlockAccessLists(_) => snap_off + Snap2BlockAccessLists::CODE,
 
             #[cfg(feature = "l2")]
             // based capability
             Message::L2(l2_msg) => {
-                eth_version.based_capability_offset() + {
+                eth_version.based_capability_offset_with_bsc(bsc_version) + {
                     match l2_msg {
                         L2Message::NewBlock(_) => NewBlock::CODE,
                         L2Message::BatchSealed(_) => BatchSealed::CODE,
@@ -277,7 +347,6 @@ impl Message {
 
     /// [`Self::decode`], refusing an eth/70 `Receipts` message with more than
     /// `max_receipts_lists` block lists before any of them is decoded.
-    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn decode_with_max_receipts_lists(
         msg_id: u8,
         data: &[u8],
@@ -285,7 +354,31 @@ impl Message {
         snap_version: Option<SnapCapVersion>,
         max_receipts_lists: usize,
     ) -> Result<Message, RLPDecodeError> {
-        if msg_id < eth_version.eth_capability_offset() {
+        Self::decode_with_bsc_and_max_receipts_lists(
+            msg_id,
+            data,
+            eth_version,
+            snap_version,
+            None,
+            max_receipts_lists,
+        )
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub(crate) fn decode_with_bsc_and_max_receipts_lists(
+        msg_id: u8,
+        data: &[u8],
+        eth_version: EthCapVersion,
+        snap_version: Option<SnapCapVersion>,
+        bsc_version: Option<BscCapVersion>,
+        max_receipts_lists: usize,
+    ) -> Result<Message, RLPDecodeError> {
+        let bsc_off = eth_version.bsc_capability_offset();
+        let eth_off = eth_version.eth_capability_offset_with_bsc(bsc_version);
+        let snap_off = eth_version.snap_capability_offset_with_bsc(bsc_version);
+        let based_off = eth_version.based_capability_offset_with_bsc(bsc_version);
+
+        if msg_id < bsc_off {
             match msg_id {
                 HelloMessage::CODE => Ok(Message::Hello(HelloMessage::decode(data)?)),
                 DisconnectMessage::CODE => {
@@ -295,9 +388,14 @@ impl Message {
                 PongMessage::CODE => Ok(Message::Pong(PongMessage::decode(data)?)),
                 _ => Err(RLPDecodeError::MalformedData),
             }
-        } else if msg_id < eth_version.snap_capability_offset() {
+        } else if msg_id < eth_off {
+            let bsc_code = msg_id - bsc_off;
+            Ok(Message::BscSubprotocol(BscSubprotocolMessage::decode(
+                bsc_code, data,
+            )?))
+        } else if msg_id < snap_off {
             // eth capability
-            match msg_id - eth_version.eth_capability_offset() {
+            match msg_id - eth_off {
                 StatusMessage68::CODE if matches!(eth_version, EthCapVersion::V68) => {
                     Ok(Message::Status68(StatusMessage68::decode(data)?))
                 }
@@ -313,6 +411,9 @@ impl Message {
                 StatusMessage72::CODE if matches!(eth_version, EthCapVersion::V72) => {
                     Ok(Message::Status72(StatusMessage72::decode(data)?))
                 }
+                NewBlockHashes::CODE if matches!(eth_version, EthCapVersion::V68) => {
+                    Ok(Message::NewBlockHashes(NewBlockHashes::decode(data)?))
+                }
                 Transactions::CODE => Ok(Message::Transactions(Transactions::decode(data)?)),
                 GetBlockHeaders::CODE => {
                     Ok(Message::GetBlockHeaders(GetBlockHeaders::decode(data)?))
@@ -320,6 +421,9 @@ impl Message {
                 BlockHeaders::CODE => Ok(Message::BlockHeaders(BlockHeaders::decode(data)?)),
                 GetBlockBodies::CODE => Ok(Message::GetBlockBodies(GetBlockBodies::decode(data)?)),
                 BlockBodies::CODE => Ok(Message::BlockBodies(BlockBodies::decode(data)?)),
+                NewBlockMessage::CODE if matches!(eth_version, EthCapVersion::V68) => Ok(
+                    Message::NewBlock(Box::new(NewBlockMessage::decode(data)?)),
+                ),
                 NewPooledTransactionHashes::CODE if !matches!(eth_version, EthCapVersion::V72) => {
                     Ok(Message::NewPooledTransactionHashes(
                         NewPooledTransactionHashes::decode(data)?,
@@ -339,6 +443,9 @@ impl Message {
                 PooledTransactions72::CODE if matches!(eth_version, EthCapVersion::V72) => Ok(
                     Message::PooledTransactions72(PooledTransactions72::decode(data)?),
                 ),
+                UpgradeStatus::CODE if matches!(eth_version, EthCapVersion::V68) => {
+                    Ok(Message::UpgradeStatus(UpgradeStatus::decode(data)?))
+                }
                 GetCells::CODE if matches!(eth_version, EthCapVersion::V72) => {
                     Ok(Message::GetCells(GetCells::decode(data)?))
                 }
@@ -394,9 +501,9 @@ impl Message {
                 }
                 _ => Err(RLPDecodeError::MalformedData),
             }
-        } else if msg_id < eth_version.based_capability_offset() {
+        } else if msg_id < based_off {
             // snap capability — version-aware dispatch
-            let snap_code = msg_id - eth_version.snap_capability_offset();
+            let snap_code = msg_id - snap_off;
             let snap_v = snap_version.ok_or(RLPDecodeError::MalformedData)?;
             if !snap_v.is_valid_code(snap_code) {
                 return Err(RLPDecodeError::MalformedData);
@@ -427,19 +534,17 @@ impl Message {
         } else {
             // based capability
             #[cfg(feature = "l2")]
-            return Ok(Message::L2(
-                match msg_id - eth_version.based_capability_offset() {
-                    messages::NewBlock::CODE => {
-                        let decoded = l2::messages::NewBlock::decode(data)?;
-                        L2Message::NewBlock(decoded)
-                    }
-                    BatchSealed::CODE => {
-                        let decoded = l2::messages::BatchSealed::decode(data)?;
-                        L2Message::BatchSealed(decoded)
-                    }
-                    _ => return Err(RLPDecodeError::MalformedData),
-                },
-            ));
+            return Ok(Message::L2(match msg_id - based_off {
+                messages::NewBlock::CODE => {
+                    let decoded = l2::messages::NewBlock::decode(data)?;
+                    L2Message::NewBlock(decoded)
+                }
+                BatchSealed::CODE => {
+                    let decoded = l2::messages::BatchSealed::decode(data)?;
+                    L2Message::BatchSealed(decoded)
+                }
+                _ => return Err(RLPDecodeError::MalformedData),
+            }));
 
             #[cfg(not(feature = "l2"))]
             Err(RLPDecodeError::MalformedData)
@@ -451,7 +556,16 @@ impl Message {
         buf: &mut dyn BufMut,
         eth_version: EthCapVersion,
     ) -> Result<(), RLPEncodeError> {
-        self.code(eth_version).encode(buf);
+        self.encode_with_bsc(buf, eth_version, None)
+    }
+
+    pub fn encode_with_bsc(
+        &self,
+        buf: &mut dyn BufMut,
+        eth_version: EthCapVersion,
+        bsc_version: Option<BscCapVersion>,
+    ) -> Result<(), RLPEncodeError> {
+        self.code_with_bsc(eth_version, bsc_version).encode(buf);
         match self {
             Message::Hello(msg) => msg.encode(buf),
             Message::Disconnect(msg) => msg.encode(buf),
@@ -462,14 +576,18 @@ impl Message {
             Message::Status70(msg) => msg.encode(buf),
             Message::Status71(msg) => msg.encode(buf),
             Message::Status72(msg) => msg.encode(buf),
+            Message::NewBlockHashes(msg) => msg.encode(buf),
             Message::Transactions(msg) => msg.encode(buf),
             Message::GetBlockHeaders(msg) => msg.encode(buf),
             Message::BlockHeaders(msg) => msg.encode(buf),
             Message::GetBlockBodies(msg) => msg.encode(buf),
             Message::BlockBodies(msg) => msg.encode(buf),
+            Message::NewBlock(msg) => msg.encode(buf),
             Message::NewPooledTransactionHashes(msg) => msg.encode(buf),
             Message::GetPooledTransactions(msg) => msg.encode(buf),
             Message::PooledTransactions(msg) => msg.encode(buf),
+            Message::UpgradeStatus(msg) => msg.encode(buf),
+            Message::BscSubprotocol(msg) => msg.encode(buf),
             Message::NewPooledTransactionHashes72(msg) => msg.encode(buf),
             Message::PooledTransactions72(msg) => msg.encode(buf),
             Message::GetCells(msg) => msg.encode(buf),
@@ -558,18 +676,31 @@ impl Message {
     /// Same as [`Self::routed_response_id`], also returning the wire response kind for
     /// budgeted snap responses so [`RLPxCodec`] can reject unexpected response variants BEFORE
     /// full decompression/decoding (P1-2).
-    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn routed_response_info(
         msg_id: u8,
         data: &[u8],
         eth_version: EthCapVersion,
         snap_version: Option<SnapCapVersion>,
     ) -> Result<Option<(u64, Option<ExpectedResponseKind>)>, RLPDecodeError> {
+        Self::routed_response_info_with_bsc(msg_id, data, eth_version, snap_version, None)
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub(crate) fn routed_response_info_with_bsc(
+        msg_id: u8,
+        data: &[u8],
+        eth_version: EthCapVersion,
+        snap_version: Option<SnapCapVersion>,
+        bsc_version: Option<BscCapVersion>,
+    ) -> Result<Option<(u64, Option<ExpectedResponseKind>)>, RLPDecodeError> {
+        let eth_off = eth_version.eth_capability_offset_with_bsc(bsc_version);
+        let snap_off = eth_version.snap_capability_offset_with_bsc(bsc_version);
+        let based_off = eth_version.based_capability_offset_with_bsc(bsc_version);
         let mut response_kind = None;
-        let is_routed_response = if msg_id < eth_version.eth_capability_offset() {
+        let is_routed_response = if msg_id < eth_off {
             false
-        } else if msg_id < eth_version.snap_capability_offset() {
-            match msg_id - eth_version.eth_capability_offset() {
+        } else if msg_id < snap_off {
+            match msg_id - eth_off {
                 // Receipts68, Receipts69 and Receipts70 share one code.
                 BlockHeaders::CODE | BlockBodies::CODE | Receipts68::CODE => true,
                 BlockAccessLists::CODE => {
@@ -577,8 +708,8 @@ impl Message {
                 }
                 _ => false,
             }
-        } else if msg_id < eth_version.based_capability_offset() {
-            let snap_code = msg_id - eth_version.snap_capability_offset();
+        } else if msg_id < based_off {
+            let snap_code = msg_id - snap_off;
             if snap_version.is_some_and(|version| version.is_valid_code(snap_code)) {
                 match snap_code {
                     AccountRange::CODE => {
@@ -659,7 +790,11 @@ impl Message {
             | Message::Transactions(_)
             | Message::NewPooledTransactionHashes(_)
             | Message::NewPooledTransactionHashes72(_)
-            | Message::BlockRangeUpdate(_) => None,
+            | Message::BlockRangeUpdate(_)
+            | Message::NewBlockHashes(_)
+            | Message::NewBlock(_)
+            | Message::UpgradeStatus(_)
+            | Message::BscSubprotocol(_) => None,
             #[cfg(feature = "l2")]
             Message::L2(_) => None,
         }
@@ -700,6 +835,10 @@ impl Message {
             Message::BlockRangeUpdate(_) => "BlockRangeUpdate",
             Message::GetBlockAccessLists(_) => "GetBlockAccessLists",
             Message::BlockAccessLists(_) => "BlockAccessLists",
+            Message::NewBlockHashes(_) => "NewBlockHashes",
+            Message::NewBlock(_) => "NewBlock",
+            Message::UpgradeStatus(_) => "UpgradeStatus",
+            Message::BscSubprotocol(_) => "BscSubprotocol",
             Message::GetAccountRange(_) => "GetAccountRange",
             Message::AccountRange(_) => "AccountRange",
             Message::GetStorageRanges(_) => "GetStorageRanges",
@@ -752,6 +891,10 @@ impl Display for Message {
             Message::BlockRangeUpdate(_) => "eth:BlockRangeUpdate".fmt(f),
             Message::GetBlockAccessLists(_) => "eth:GetBlockAccessLists".fmt(f),
             Message::BlockAccessLists(_) => "eth:BlockAccessLists".fmt(f),
+            Message::NewBlockHashes(_) => "eth:NewBlockHashes".fmt(f),
+            Message::NewBlock(_) => "eth:NewBlock".fmt(f),
+            Message::UpgradeStatus(_) => "eth:UpgradeStatus".fmt(f),
+            Message::BscSubprotocol(msg) => write!(f, "bsc:0x{:02x}", msg.code),
             Message::GetAccountRange(_) => "snap:GetAccountRange".fmt(f),
             Message::AccountRange(_) => "snap:AccountRange".fmt(f),
             Message::GetStorageRanges(_) => "snap:GetStorageRanges".fmt(f),

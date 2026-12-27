@@ -5,7 +5,7 @@ use std::{
 
 use crate::rlpx::{
     error::PeerConnectionError,
-    message::{self as rlpx, EthCapVersion, SnapCapVersion},
+    message::{self as rlpx, BscCapVersion, EthCapVersion, SnapCapVersion},
     utils::ecdh_xchng,
 };
 
@@ -218,6 +218,7 @@ pub struct RLPxCodec {
     pub(crate) egress_aes: Aes256Ctr128BE,
     pub(crate) eth_version: Arc<RwLock<EthCapVersion>>,
     pub(crate) snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    pub(crate) bsc_version: Arc<RwLock<Option<BscCapVersion>>>,
     awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 }
 
@@ -265,8 +266,17 @@ impl RLPxCodec {
             egress_aes,
             eth_version,
             snap_version,
+            bsc_version: Arc::new(RwLock::new(None)),
             awaited_responses: Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
         })
+    }
+
+    pub(crate) fn with_bsc_version(
+        mut self,
+        bsc_version: Arc<RwLock<Option<BscCapVersion>>>,
+    ) -> Self {
+        self.bsc_version = bsc_version;
+        self
     }
 
     pub(crate) fn with_awaited_responses(
@@ -443,6 +453,10 @@ impl Decoder for RLPxCodec {
                 .snap_version
                 .read()
                 .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
+            let bsc_ver = *self
+                .bsc_version
+                .read()
+                .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
             // The connection matches a response to its request only after decoding it, and
             // decoding can take tens of times the message's size in memory (a one-byte storage
             // key becomes a 32-byte `U256`). Unrequested responses fail the connection, while
@@ -451,9 +465,9 @@ impl Decoder for RLPxCodec {
             let mut active_budget_hold: Option<(u64, Arc<tokio::sync::OwnedSemaphorePermit>)> =
                 None;
             let mut max_receipts_lists = 0;
-            if let Some((id, resp_kind)) =
-                rlpx::Message::routed_response_info(msg_id, msg_data, eth_ver, snap_ver)?
-            {
+            if let Some((id, resp_kind)) = rlpx::Message::routed_response_info_with_bsc(
+                msg_id, msg_data, eth_ver, snap_ver, bsc_ver,
+            )? {
                 let status = self
                     .awaited_responses
                     .lock()
@@ -482,11 +496,12 @@ impl Decoder for RLPxCodec {
             // Hold `active_budget_hold` on the stack across `Message::decode` so concurrent
             // caller cancellation cannot release the semaphore permits while decoding is live,
             // then transfer ownership to `IncomingMessage` via `push_decoded_budget` (P1-2)!
-            let decoded = rlpx::Message::decode_with_max_receipts_lists(
+            let decoded = rlpx::Message::decode_with_bsc_and_max_receipts_lists(
                 msg_id,
                 msg_data,
                 eth_ver,
                 snap_ver,
+                bsc_ver,
                 max_receipts_lists,
             )?;
             if let Some((id, budget)) = active_budget_hold
@@ -521,13 +536,15 @@ impl Encoder<rlpx::Message> for RLPxCodec {
                 .insert(id, message.max_receipts_lists());
         }
         let mut frame_data = vec![];
-        message.encode(
-            &mut frame_data,
-            *self
-                .eth_version
-                .read()
-                .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?,
-        )?;
+        let eth_ver = *self
+            .eth_version
+            .read()
+            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
+        let bsc_ver = *self
+            .bsc_version
+            .read()
+            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
+        message.encode_with_bsc(&mut frame_data, eth_ver, bsc_ver)?;
 
         // The frame header carries the size in 3 bytes, and peers reject frames above
         // MAX_MESSAGE_SIZE: refuse to send one rather than announce a truncated size.

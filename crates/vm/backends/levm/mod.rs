@@ -546,7 +546,10 @@ struct WarmUnit<'a> {
 #[cfg(feature = "rayon")]
 impl WarmUnit<'_> {
     fn gas_limit(&self) -> u64 {
-        self.txs.iter().map(|tx| tx.gas_limit()).sum()
+        self.txs
+            .iter()
+            .map(|tx| tx.gas_limit())
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Block position of the unit's first transaction, which execution reaches first.
@@ -1061,7 +1064,10 @@ const HEAVY_SENDER_GAS_FRACTION: u64 = 8;
 /// writes, and blocks without a heavy sender warm exactly as before.
 #[cfg(feature = "rayon")]
 fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<WarmUnit<'_>> {
-    let total_gas: u64 = groups.iter().map(WarmUnit::gas_limit).sum();
+    let total_gas: u64 = groups
+        .iter()
+        .map(WarmUnit::gas_limit)
+        .fold(0u64, u64::saturating_add);
     let threshold = (total_gas / workers.max(1) as u64).max(total_gas / HEAVY_SENDER_GAS_FRACTION);
     split_heavy_sender_groups_with_threshold(groups, threshold)
 }
@@ -20321,8 +20327,10 @@ impl LEVM {
                                 )> = Vec::new();
                                 let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
                                 let cold_split_threshold = cold.then(|| {
-                                    let total_gas: u64 =
-                                        raw_tail_units.iter().map(WarmUnit::gas_limit).sum();
+                                    let total_gas: u64 = raw_tail_units
+                                        .iter()
+                                        .map(WarmUnit::gas_limit)
+                                        .fold(0u64, u64::saturating_add);
                                     let workers = rayon::current_num_threads().max(1) as u64;
                                     (total_gas / workers).max(total_gas / HEAVY_SENDER_GAS_FRACTION)
                                 });
@@ -23353,6 +23361,50 @@ impl LEVM {
     /// Per-tx `Environment` builder that takes the block-invariant `EVMConfig` and
     /// `chain_id` precomputed once per block, avoiding a per-tx `get_chain_config()`
     /// dyn-dispatch `ChainConfig` copy + `fork`/blob-schedule recompute.
+    /// Public wrapper around [`Self::setup_env_with_config`] for downstream chain executors
+    /// (e.g. BNB Smart Chain `BscBlockExecutor`) that customize per-tx `Environment` fields.
+    pub fn setup_tx_env(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        config: EVMConfig,
+        chain_id: u64,
+        vm_type: VMType,
+        base_blob_fee_per_gas: Option<U256>,
+    ) -> Result<Environment, EvmError> {
+        Self::setup_env_with_config(
+            tx,
+            tx_sender,
+            block_header,
+            config,
+            chain_id,
+            vm_type,
+            base_blob_fee_per_gas,
+        )
+        .map_err(VMError::into)
+    }
+
+    /// Execute a transaction with a pre-configured [`Environment`] against `db`.
+    pub fn execute_tx_with_env(
+        tx: &Transaction,
+        env: Environment,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        stateless_validator: Option<&dyn StatelessValidator>,
+    ) -> Result<ExecutionReport, EvmError> {
+        let mut vm = VM::new(
+            env,
+            db,
+            tx,
+            LevmCallTracer::disabled(),
+            vm_type,
+            crypto,
+            stateless_validator,
+        )?;
+        vm.execute().map_err(VMError::into)
+    }
+
     fn setup_env_with_config(
         tx: &Transaction,
         tx_sender: Address,
@@ -23403,6 +23455,10 @@ impl LEVM {
             disable_sender_eoa_check: false,
             disable_execution_gas_cap: false,
             is_system_call: false,
+            is_bsc_system_tx: false,
+            fee_sink_override: None,
+            prohibit_coinbase_execution: false,
+            eip7702_skip_authority: None,
         };
 
         Ok(env)
@@ -24818,6 +24874,10 @@ pub(crate) fn env_from_generic(
         // keep the transaction rule so their answers hold for a real transaction.
         disable_execution_gas_cap: false,
         is_system_call: false,
+        is_bsc_system_tx: false,
+        fee_sink_override: None,
+        prohibit_coinbase_execution: false,
+        eip7702_skip_authority: None,
     })
 }
 

@@ -1120,6 +1120,13 @@ impl<'a> VM<'a> {
             let Some(authority_address) = authority else {
                 continue;
             };
+            if self
+                .env
+                .eip7702_skip_authority
+                .is_some_and(|skip| skip(&authority_address))
+            {
+                continue;
+            }
 
             // 4. Add authority to accessed_addresses (as defined in EIP-2929).
             let authority_account = self.db.get_account(authority_address)?;

@@ -364,6 +364,60 @@ impl PrecompileMoves {
     }
 }
 
+/// Optional downstream chain precompile provider (e.g. BNB Smart Chain custom bridge/BLS/CAS20
+/// precompiles and fork-specific precompile gas overrides).
+pub trait CustomPrecompiles: Send + Sync {
+    /// Whether `address` should be treated as an active precompile on this block's fork.
+    /// - `Some(true)`: active precompile (warmed at tx start on Berlin+, dispatches via `execute`)
+    /// - `Some(false)`: explicitly disabled/suspended even if Ethereum considers it a precompile
+    /// - `None`: defer to standard Ethereum `is_precompile`
+    fn is_precompile(&self, address: &Address) -> Option<bool>;
+
+    /// Active custom precompile addresses to pre-warm at transaction entry under EIP-2929.
+    fn warm_addresses(&self) -> &[Address] {
+        &[]
+    }
+
+    /// Execute a custom or fork-overridden precompile. Returning `None` delegates to standard
+    /// Ethereum `execute_precompile`.
+    fn execute(
+        &self,
+        address: Address,
+        calldata: &[u8],
+        gas_remaining: &mut u64,
+    ) -> Option<Result<Bytes, VMError>>;
+}
+
+/// [`is_precompile`], honoring any simulation-only precompile relocations and optional
+/// downstream chain [`CustomPrecompiles`].
+#[inline(always)]
+pub fn is_precompile_with_moves_and_custom(
+    address: &Address,
+    fork: Fork,
+    vm_type: VMType,
+    moves: Option<&PrecompileMoves>,
+    custom: Option<&dyn CustomPrecompiles>,
+) -> bool {
+    let check_base = |addr: &Address| -> bool {
+        if let Some(custom) = custom
+            && let Some(active) = custom.is_precompile(addr)
+        {
+            return active;
+        }
+        is_precompile(addr, fork, vm_type)
+    };
+    let Some(moves) = moves else {
+        return check_base(address);
+    };
+    if let Some(source) = moves.source_for(address) {
+        return check_base(&source);
+    }
+    if moves.is_suppressed(address) {
+        return false;
+    }
+    check_base(address)
+}
+
 /// [`is_precompile`], honoring any simulation-only precompile relocations.
 ///
 /// With `moves == None` this is exactly [`is_precompile`] — the consensus path.
@@ -374,20 +428,7 @@ pub fn is_precompile_with_moves(
     vm_type: VMType,
     moves: Option<&PrecompileMoves>,
 ) -> bool {
-    let Some(moves) = moves else {
-        return is_precompile(address, fork, vm_type);
-    };
-    // A destination wins over the address's own identity: `movePrecompileToAddress`
-    // may legitimately target an address that is itself a precompile. A destination
-    // cannot also be overridden — the RPC layer rejects that, as geth does — so this
-    // never has to arbitrate between a relocation and a suppression.
-    if let Some(source) = moves.source_for(address) {
-        return is_precompile(&source, fork, vm_type);
-    }
-    if moves.is_suppressed(address) {
-        return false;
-    }
-    is_precompile(address, fork, vm_type)
+    is_precompile_with_moves_and_custom(address, fork, vm_type, moves, None)
 }
 
 /// The address whose precompile implementation should execute for a call to

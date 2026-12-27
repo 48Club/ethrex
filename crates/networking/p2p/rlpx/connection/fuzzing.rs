@@ -277,6 +277,10 @@ macro_rules! message_variants {
         pub fn message_variant(message: &Message) -> &'static str {
             match message {
                 $(Message::$variant(_) => stringify!($variant),)+
+                Message::NewBlockHashes(_) => "NewBlockHashes",
+                Message::NewBlock(_) => "NewBlock",
+                Message::UpgradeStatus(_) => "UpgradeStatus",
+                Message::BscSubprotocol(_) => "BscSubprotocol",
                 #[cfg(feature = "l2")]
                 Message::L2(_) => "L2",
             }

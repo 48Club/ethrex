@@ -95,12 +95,7 @@ impl StatusMessage70 {
 
         let genesis = genesis_header.hash();
         let latest_block_hash = block_header.hash();
-        let fork_id = ForkId::new(
-            chain_config,
-            genesis_header,
-            block_header.timestamp,
-            latest_block,
-        );
+        let fork_id = storage.get_fork_id_sync()?;
 
         Ok(StatusMessage70 {
             eth_version: 70,

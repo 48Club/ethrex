@@ -97,5 +97,6 @@ pub mod utils;
 pub mod test_utils;
 
 pub use discovery::DiscoveryConfig;
+pub use network::P2PChainHooks;
 pub use network::periodically_show_peer_stats;
 pub use network::start_network;

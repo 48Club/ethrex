@@ -2054,6 +2054,13 @@ impl<'a> VM<'a> {
             }
             None => Substate::initialize(&env, tx)?,
         };
+        if env.config.fork >= Fork::Berlin
+            && let Some(custom) = db.custom_precompiles.as_deref()
+        {
+            for &addr in custom.warm_addresses() {
+                substate.accessed_addresses.insert(addr);
+            }
+        }
 
         let (callee, is_create) = Self::get_tx_callee(tx, db, &env, &mut substate)?;
 
@@ -4245,11 +4252,12 @@ impl<'a> VM<'a> {
     /// `movePrecompileToAddress`. Identical to the plain check on consensus paths,
     /// where `db.precompile_moves` is `None`.
     pub(crate) fn address_is_precompile(&self, address: &Address) -> bool {
-        precompiles::is_precompile_with_moves(
+        precompiles::is_precompile_with_moves_and_custom(
             address,
             self.env.config.fork,
             self.vm_type,
             self.db.precompile_moves.as_deref(),
+            self.db.custom_precompiles.as_deref(),
         )
     }
 
@@ -4342,6 +4350,19 @@ impl<'a> VM<'a> {
             self.current_call_frame.gas_remaining = gas_remaining as i64;
 
             return result;
+        }
+
+        if self.env.prohibit_coinbase_execution
+            && !self.current_call_frame.bytecode.is_empty()
+            && self.current_call_frame.code_address == self.env.coinbase
+        {
+            self.current_call_frame.gas_remaining = 0;
+            return Ok(ContextResult {
+                result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
+                gas_used: self.current_call_frame.gas_limit,
+                gas_spent: self.current_call_frame.gas_limit,
+                output: ReturnData::default(),
+            });
         }
 
         // Specialize the dispatch loop on whether a struct-log tracer is active.
@@ -5780,6 +5801,12 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if let Some(custom) = self.db.custom_precompiles.clone() {
+            let input_owned = calldata.with_slice(|s| s.to_vec())?;
+            if let Some(output) = custom.execute(precompile_address, &input_owned, gas_remaining) {
+                return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+            }
+        }
         if precompile_address == precompiles::IDENTITY.address
             && let CallData::Owned(bytes) = calldata
         {
@@ -5852,6 +5879,12 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if let Some(custom) = self.db.custom_precompiles.clone() {
+            let input_owned = calldata.with_slice(|s| s.to_vec())?;
+            if let Some(output) = custom.execute(precompile_address, &input_owned, gas_remaining) {
+                return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+            }
+        }
         if precompile_address == precompiles::IDENTITY.address
             && let CallData::Owned(bytes) = calldata
         {

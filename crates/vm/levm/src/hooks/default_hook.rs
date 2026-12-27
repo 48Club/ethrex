@@ -54,6 +54,36 @@ impl Hook for DefaultHook {
             return Ok(());
         }
 
+        if vm.env.is_bsc_system_tx {
+            let sender_address = vm.env.origin;
+            let mut sender_split = vm.db.load_account_split(sender_address)?;
+            let sender_nonce = sender_split.account.info.nonce;
+            let sender_balance = sender_split.account.info.balance;
+            let value = vm.current_call_frame.msg_value;
+            if !vm.env.disable_nonce_check && sender_nonce != vm.env.tx_nonce {
+                return Err(TxValidationError::NonceMismatch {
+                    expected: sender_nonce,
+                    actual: vm.env.tx_nonce,
+                }
+                .into());
+            }
+            if !vm.env.disable_balance_check && sender_balance < value {
+                return Err(TxValidationError::InsufficientAccountFunds.into());
+            }
+            sender_split.mark_mut_with_journal(sender_address, &mut vm.state_journal);
+            let new_nonce = sender_nonce
+                .checked_add(1)
+                .ok_or(TxValidationError::NonceIsMax)?;
+            sender_split.account.info.nonce = new_nonce;
+            let mut intrinsic = vm.get_intrinsic_gas()?;
+            intrinsic.regular = 0;
+            intrinsic.state = 0;
+            vm.add_intrinsic_gas(&intrinsic)?;
+            transfer_value(vm)?;
+            set_bytecode_and_code_address(vm)?;
+            return Ok(());
+        }
+
         let sender_address = vm.env.origin;
 
         // Fuse sender read, upfront fee deduction (3), and nonce increment (7) into a single
@@ -418,6 +448,18 @@ impl Hook for DefaultHook {
             return Ok(());
         }
 
+        if vm.env.is_bsc_system_tx {
+            if !ctx_result.is_success() {
+                undo_value_transfer(vm)?;
+            }
+            vm.substate.refunded_gas = 0;
+            ctx_result.gas_spent = ctx_result.gas_used;
+            if vm.substate.has_selfdestruct() {
+                delete_self_destruct_accounts(vm)?;
+            }
+            return Ok(());
+        }
+
         if !ctx_result.is_success() {
             undo_value_transfer(vm)?;
         }
@@ -611,8 +653,19 @@ pub fn pay_coinbase(vm: &mut VM<'_>, gas_to_pay: u64) -> Result<(), VMError> {
         vm.env.gas_price.saturating_sub(vm.env.base_fee_per_gas)
     };
 
-    let coinbase_fee = checked_mul_small(U256::from(gas_to_pay), priority_fee_per_gas)
+    let mut coinbase_fee = checked_mul_small(U256::from(gas_to_pay), priority_fee_per_gas)
         .ok_or(InternalError::Overflow)?;
+
+    let fee_recipient = if let Some(sink) = vm.env.fee_sink_override {
+        if vm.env.config.fork >= Fork::Cancun && !vm.env.tx_blob_hashes.is_empty() {
+            let blob_cost =
+                calculate_blob_gas_cost(&vm.env.tx_blob_hashes, vm.env.base_blob_fee_per_gas)?;
+            coinbase_fee = coinbase_fee.saturating_add(blob_cost);
+        }
+        sink
+    } else {
+        vm.env.coinbase
+    };
 
     // Per EIP-7928: Coinbase must appear in BAL when there's a user transaction,
     // even if the priority fee is zero. The spec reads the coinbase for every user
@@ -621,21 +674,25 @@ pub fn pay_coinbase(vm: &mut VM<'_>, gas_to_pay: u64) -> Result<(), VMError> {
     if !vm.env.is_system_call
         && let Some(recorder) = vm.db.bal_recorder.as_mut()
     {
-        recorder.record_touched_address(vm.env.coinbase);
+        recorder.record_touched_address(fee_recipient);
     }
 
     // The fee is a credit whatever the coinbase holds, so it is not a read of the transaction
     // (see `GeneralizedDatabase::tx_reads`).
     let paused = std::mem::replace(&mut vm.db.reads_paused, true);
-    let result = pay_coinbase_fee(vm, coinbase_fee);
+    let result = pay_recipient_fee(vm, fee_recipient, coinbase_fee);
     vm.db.reads_paused = paused;
     result
 }
 
-fn pay_coinbase_fee(vm: &mut VM<'_>, coinbase_fee: U256) -> Result<(), VMError> {
+fn pay_recipient_fee(
+    vm: &mut VM<'_>,
+    recipient: Address,
+    coinbase_fee: U256,
+) -> Result<(), VMError> {
     // Only pay coinbase if there's actually a fee to pay.
     if !coinbase_fee.is_zero() {
-        vm.increase_account_balance(vm.env.coinbase, coinbase_fee)?;
+        vm.increase_account_balance(recipient, coinbase_fee)?;
     } else if !vm.env.is_system_call {
         // The spec reads the coinbase account unconditionally during user-tx
         // fee transfer (EELS `process_transaction` calls `get_account` before
@@ -644,7 +701,7 @@ fn pay_coinbase_fee(vm: &mut VM<'_>, coinbase_fee: U256) -> Result<(), VMError> 
         // (including gas-price-zero txs on zero-base-fee chains) so execution
         // witnesses (EIP-8025) record the coinbase trie path, including its
         // exclusion proof when it doesn't exist.
-        vm.db.get_account(vm.env.coinbase)?;
+        vm.db.get_account(recipient)?;
     }
 
     Ok(())

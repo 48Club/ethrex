@@ -7,7 +7,10 @@ use crate::rlpx::{
     utils::{decode_leading_hashes, finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
-use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
+use ethrex_common::{
+    U256,
+    types::{Block, BlockBody, BlockHash, BlockHeader, BlockNumber},
+};
 use ethrex_rlp::{
     decode::RLPDecode,
     encode::{RLPEncode, list_length},
@@ -504,6 +507,26 @@ impl BlockBodies {
 /// [`MAX_TRANSACTIONS_MEMORY`] are dropped: a response may have fewer bodies than were requested,
 /// and the rest are requested again. The first body may take what a valid block does. Ommers and
 /// withdrawals take at most a few times what they do in the message.
+fn decode_wire_block_body(body: &[u8]) -> Result<BlockBody, RLPDecodeError> {
+    let decoder = Decoder::new(body)?;
+    let (transactions, decoder) = decoder.decode_field("transactions")?;
+    let (ommers, decoder) = decoder.decode_field("ommers")?;
+    let (withdrawals, decoder) = decoder.decode_optional_field();
+    // BSC Cancun+ peers may append a trailing blob-sidecars list element after `withdrawals`.
+    let decoder = if withdrawals.is_some() && !decoder.is_done() {
+        let (_sidecars, decoder) = decoder.get_encoded_item_ref()?;
+        decoder
+    } else {
+        decoder
+    };
+    finish_exact(decoder)?;
+    Ok(BlockBody {
+        transactions,
+        ommers,
+        withdrawals,
+    })
+}
+
 fn decode_block_bodies(
     decoder: Decoder<'_>,
 ) -> Result<(Vec<BlockBody>, Decoder<'_>), RLPDecodeError> {
@@ -523,10 +546,144 @@ fn decode_block_bodies(
                 break;
             }
         }
-        block_bodies.push(BlockBody::decode(body)?);
+        block_bodies.push(decode_wire_block_body(body)?);
         bodies = next;
     }
     Ok((block_bodies, rest))
+}
+
+/// `eth/68` `NewBlockHashes` (0x01): `[[blockHash_0, number_0], [blockHash_1, number_1], ...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBlockHashes {
+    pub hashes: Vec<(BlockHash, BlockNumber)>,
+}
+
+impl RLPxMessage for NewBlockHashes {
+    const CODE: u8 = 0x01;
+
+    fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        let mut encoded_data = Vec::new();
+        self.hashes.encode(&mut encoded_data);
+        let msg_data = snappy_compress(encoded_data)?;
+        buf.put_slice(&msg_data);
+        Ok(())
+    }
+
+    fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
+        let decompressed_data = snappy_decompress(msg_data)?;
+        count_bounded_rlp_items(&decompressed_data, "newBlockHashes", MAX_HEADERS)?;
+        let hashes = Vec::<(BlockHash, BlockNumber)>::decode(&decompressed_data)?;
+        Ok(Self { hashes })
+    }
+}
+
+/// `eth/68` `NewBlock` (0x07): `[block, td, sidecars?]`.
+#[derive(Debug, Clone)]
+pub struct NewBlockMessage {
+    pub block: Block,
+    pub total_difficulty: U256,
+}
+
+impl RLPxMessage for NewBlockMessage {
+    const CODE: u8 = 0x07;
+
+    fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        let mut encoded_data = Vec::new();
+        Encoder::new(&mut encoded_data)
+            .encode_field(&self.block)
+            .encode_field(&self.total_difficulty)
+            .finish();
+        let msg_data = snappy_compress(encoded_data)?;
+        buf.put_slice(&msg_data);
+        Ok(())
+    }
+
+    fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
+        let decompressed_data = snappy_decompress(msg_data)?;
+        let decoder = Decoder::new(&decompressed_data)?;
+        let (block_rlp, decoder) = decoder.get_encoded_item_ref()?;
+        let block_dec = Decoder::new(block_rlp)?;
+        let (header, block_dec): (BlockHeader, _) = block_dec.decode_field("header")?;
+        let (txs_rlp, block_dec) = block_dec.get_encoded_item_ref()?;
+        check_transactions_memory(txs_rlp, MAX_BLOCK_TRANSACTIONS_MEMORY)?;
+        let transactions = Vec::decode(txs_rlp)?;
+        let (ommers, block_dec) = block_dec.decode_field("ommers")?;
+        let (withdrawals, mut block_dec) = block_dec.decode_optional_field();
+        // Ignore optional trailing sidecars / BAL fields inside `Block` on BSC peers.
+        while !block_dec.is_done() {
+            let (_extra, next) = block_dec.get_encoded_item_ref()?;
+            block_dec = next;
+        }
+        let _ = block_dec.finish_unchecked();
+        let (total_difficulty, mut decoder): (U256, _) = decoder.decode_field("totalDifficulty")?;
+        while !decoder.is_done() {
+            let (_extra, next) = decoder.get_encoded_item_ref()?;
+            decoder = next;
+        }
+        let _ = decoder.finish_unchecked();
+        Ok(Self {
+            block: Block::new(
+                header,
+                BlockBody {
+                    transactions,
+                    ommers,
+                    withdrawals,
+                },
+            ),
+            total_difficulty,
+        })
+    }
+}
+
+/// BSC `eth/68` handshake extension `UpgradeStatus` (0x0b): `[[disable_peer_tx_broadcast]]`
+/// (or `[b""]` when extension is empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeStatus {
+    pub disable_peer_tx_broadcast: bool,
+}
+
+impl RLPxMessage for UpgradeStatus {
+    const CODE: u8 = 0x0b;
+
+    fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        let encoded_data = if self.disable_peer_tx_broadcast {
+            vec![0xc2, 0xc1, 0x01]
+        } else {
+            vec![0xc2, 0xc1, 0x80]
+        };
+        let msg_data = snappy_compress(encoded_data)?;
+        buf.put_slice(&msg_data);
+        Ok(())
+    }
+
+    fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
+        let decompressed_data = snappy_decompress(msg_data)?;
+        let outer = Decoder::new(&decompressed_data)?;
+        if outer.is_done() {
+            return Ok(Self {
+                disable_peer_tx_broadcast: false,
+            });
+        }
+        let (ext_item, outer) = outer.get_encoded_item_ref()?;
+        let _ = outer.finish_unchecked();
+        if ext_item == [0x80] || ext_item == [0xc0] {
+            return Ok(Self {
+                disable_peer_tx_broadcast: false,
+            });
+        }
+        let inner = Decoder::new(ext_item)?;
+        if inner.is_done() {
+            return Ok(Self {
+                disable_peer_tx_broadcast: false,
+            });
+        }
+        let (disable_peer_tx_broadcast, inner): (bool, _) =
+            inner.decode_field("disablePeerTxBroadcast")?;
+        let _ = inner.finish_unchecked();
+        Ok(Self {
+            disable_peer_tx_broadcast,
+        })
+    }
 }
 
 impl RLPxMessage for BlockBodies {

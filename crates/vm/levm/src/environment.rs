@@ -489,6 +489,19 @@ pub struct Environment {
     /// EIP-7002, EIP-7251 etc.). Skips the block-level gas-allowance check since system
     /// calls are allowed to exceed `block_gas_limit` (their 30M cap is a separate rule).
     pub is_system_call: bool,
+    /// When true, executes a PoSA/BSC post-block signed system transaction: zero intrinsic gas,
+    /// zero gas refund, bypasses tx gas limit caps/floors/block allowance, skips fee payment,
+    /// while still bumping the sender's account nonce and transferring `msg_value`.
+    pub is_bsc_system_tx: bool,
+    /// Optional fee collector override (e.g. `SYSTEM_ADDRESS` on BSC, which receives both
+    /// regular execution gas fees and EIP-4844 blob gas fees for end-of-block distribution).
+    pub fee_sink_override: Option<Address>,
+    /// When true (e.g. BSC Pasteur+), rejects `STATICCALL` to a non-precompile `coinbase` and
+    /// halts bytecode execution in `coinbase`'s context, consuming frame gas.
+    pub prohibit_coinbase_execution: bool,
+    /// Optional EIP-7702 authority filter returning `true` to skip an authorization (e.g. BSC
+    /// Nano bridge-exploit blacklist).
+    pub eip7702_skip_authority: Option<fn(&Address) -> bool>,
 }
 
 /// This struct holds special configuration variables specific to the
@@ -514,7 +527,7 @@ impl EVMConfig {
     }
 
     pub fn new_from_chain_config(chain_config: &ChainConfig, block_header: &BlockHeader) -> Self {
-        let fork = chain_config.fork(block_header.timestamp);
+        let fork = chain_config.fork_at(block_header.number, block_header.timestamp);
 
         let blob_schedule = chain_config
             .get_fork_blob_schedule(block_header.timestamp)

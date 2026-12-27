@@ -139,6 +139,7 @@ pub async fn bind_api(
             log_query_limits,
             result_cache: Default::default(),
             quotes: Default::default(),
+            custom_rpc_handler: None,
         },
         valid_delegation_addresses,
         sponsor_pk,

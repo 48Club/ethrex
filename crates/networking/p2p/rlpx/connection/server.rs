@@ -9,7 +9,7 @@ use crate::utils::{node_id, public_key_from_signing_key};
 use crate::{
     backend,
     metrics::METRICS,
-    network::P2PContext,
+    network::{P2PChainHooks, P2PContext},
     peer_table::{PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         Message,
@@ -17,7 +17,7 @@ use crate::{
         error::PeerConnectionError,
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
-            blocks::{BlockBodies, BlockHeaders},
+            blocks::{BlockBodies, BlockHeaders, UpgradeStatus},
             cells::{
                 CellsResponseError, GET_CELLS_SOFT_LIMIT_HASHES, GetCells, MAX_CELLS_SERVED,
                 MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS, cells_per_hash,
@@ -36,7 +36,7 @@ use crate::{
             },
             update::BlockRangeUpdate,
         },
-        message::{EthCapVersion, SnapCapVersion},
+        message::{BscCapVersion, EthCapVersion, SnapCapVersion},
         p2p::{
             self, Capability, DisconnectMessage, DisconnectReason, PingMessage, PongMessage,
             SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities_for_store,
@@ -557,6 +557,9 @@ pub struct Established {
     pub(crate) capabilities: Vec<Capability>,
     pub(crate) negotiated_eth_capability: Option<Capability>,
     pub(crate) negotiated_snap_capability: Option<Capability>,
+    pub(crate) negotiated_bsc_capability: Option<Capability>,
+    pub(crate) chain_hooks: Option<Arc<dyn P2PChainHooks>>,
+    pub(crate) peer_connection: Option<PeerConnection>,
     pub(crate) last_block_range_update_block: u64,
     /// Maps request ID to (original announcement, actually requested hashes, request time).
     /// The announcement is kept for response validation; the hashes track in-flight state.
@@ -782,6 +785,9 @@ impl Established {
         {
             debug!("Failed to remove peer from tx broadcaster: {e}");
         }
+        if let Some(hooks) = &self.chain_hooks {
+            hooks.on_peer_disconnected(self.node.node_id());
+        }
     }
 }
 
@@ -820,6 +826,7 @@ impl PeerConnectionServer {
         let eth_version = Arc::new(RwLock::new(EthCapVersion::default()));
         // snap_version starts as None; set after hello-exchange to the negotiated snap version.
         let snap_version: Arc<RwLock<Option<SnapCapVersion>>> = Arc::new(RwLock::new(None));
+        let bsc_version: Arc<RwLock<Option<BscCapVersion>>> = Arc::new(RwLock::new(None));
         // Take ownership of the state, replacing with HandshakeFailed as placeholder
         let state = std::mem::replace(&mut self.state, ConnectionState::HandshakeFailed);
         #[cfg(test)]
@@ -846,6 +853,7 @@ impl PeerConnectionServer {
                 state,
                 eth_version.clone(),
                 snap_version.clone(),
+                bsc_version.clone(),
                 Arc::clone(&self.awaited_responses),
             ),
         )
@@ -873,6 +881,7 @@ impl PeerConnectionServer {
                         peer_socket,
                         eth_version,
                         snap_version,
+                        bsc_version,
                     ),
                 )
                 .await
@@ -1366,6 +1375,7 @@ async fn initialize_connection<S>(
     peer_socket: Arc<TcpStream>,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    bsc_version: Arc<RwLock<Option<BscCapVersion>>>,
 ) -> Result<(), PeerConnectionError>
 where
     S: Unpin + Send + Stream<Item = Result<Message, PeerConnectionError>> + 'static,
@@ -1399,16 +1409,27 @@ where
         .write()
         .map_err(|err| PeerConnectionError::InternalError(err.to_string()))? = snap_ver;
 
+    let bsc_ver = match &state.negotiated_bsc_capability {
+        Some(cap) if cap == &Capability::bsc(1) => Some(BscCapVersion::V1),
+        Some(cap) if cap == &Capability::bsc(2) => Some(BscCapVersion::V2),
+        _ => None,
+    };
+    *bsc_version
+        .write()
+        .map_err(|err| PeerConnectionError::InternalError(err.to_string()))? = bsc_ver;
+
     init_capabilities(state, &mut stream).await?;
 
     let mut connection = PeerConnection {
         handle: ctx.actor_ref(),
         awaited_responses: Arc::clone(&state.awaited_responses),
     };
+    state.peer_connection = Some(connection.clone());
 
     let negotiated_capabilities: Vec<Capability> = state
-        .negotiated_eth_capability
+        .negotiated_bsc_capability
         .iter()
+        .chain(state.negotiated_eth_capability.iter())
         .chain(state.negotiated_snap_capability.iter())
         .cloned()
         .collect();
@@ -1443,6 +1464,16 @@ where
     }
 
     trace!(peer=%state.node, "Peer connection initialized.");
+
+    if let Some(hooks) = &state.chain_hooks {
+        hooks.on_peer_connected(
+            state.node.node_id(),
+            state.node.clone(),
+            connection.clone(),
+            state.negotiated_bsc_capability.clone(),
+            state.negotiated_eth_capability.clone(),
+        );
+    }
 
     // Send transactions transaction hashes from mempool at connection start
     send_all_pooled_tx_hashes(state, &mut connection).await?;
@@ -1527,6 +1558,11 @@ async fn send_all_pooled_tx_hashes(
     state: &mut Established,
     connection: &mut PeerConnection,
 ) -> Result<(), PeerConnectionError> {
+    if let Some(hooks) = &state.chain_hooks
+        && !hooks.should_broadcast_txs_to_peer(state.node.node_id())
+    {
+        return Ok(());
+    }
     // --mempool.private: locally-submitted private txs MUST NOT be
     // disclosed via the new-peer pooled-hashes dump.
     let txs = state.blockchain.mempool.get_txs_for_new_peer_dump()?;
@@ -1650,6 +1686,35 @@ where
                 ));
             }
         }
+        // BSC two-step eth/68 handshake: exchange `UpgradeStatus` (0x0b) immediately after Status.
+        if let Some(hooks) = state.chain_hooks.clone()
+            && hooks.requires_eth_upgrade_status()
+        {
+            let peer_id = state.node.node_id();
+            let disable_peer_tx_broadcast = hooks.local_disable_peer_tx_broadcast(peer_id);
+            send(
+                state,
+                Message::UpgradeStatus(UpgradeStatus {
+                    disable_peer_tx_broadcast,
+                }),
+            )
+            .await?;
+            match receive(stream).await {
+                Some(Ok(Message::UpgradeStatus(peer_upgrade))) => {
+                    hooks.on_peer_upgrade_status(peer_id, peer_upgrade.disable_peer_tx_broadcast);
+                }
+                Some(Ok(Message::Disconnect(disconnect))) => {
+                    return Err(PeerConnectionError::DisconnectReceived(disconnect.reason()));
+                }
+                Some(Ok(_)) | Some(Err(_)) | None => {
+                    send_disconnect_message(state, Some(DisconnectReason::DisconnectRequested))
+                        .await;
+                    return Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::DisconnectRequested,
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1756,10 +1821,27 @@ where
         state.blockchain.state_sync_needs_trie_nodes(),
         state.storage.is_inline_merkle_v2(),
     );
+    let eth_capabilities_to_offer: Vec<Capability> = match state
+        .chain_hooks
+        .as_ref()
+        .and_then(|h| h.supported_eth_capabilities())
+    {
+        Some(custom_eth) => custom_eth,
+        None => SUPPORTED_ETH_CAPABILITIES
+            .iter()
+            .filter(|cap| offer_eth72 || cap.version < 72)
+            .cloned()
+            .collect(),
+    };
+    let extra_capabilities: Vec<Capability> = state
+        .chain_hooks
+        .as_ref()
+        .map(|h| h.supported_extra_capabilities())
+        .unwrap_or_default();
     #[allow(unused_mut)]
-    let mut supported_capabilities: Vec<Capability> = SUPPORTED_ETH_CAPABILITIES
+    let mut supported_capabilities: Vec<Capability> = extra_capabilities
         .iter()
-        .filter(|cap| offer_eth72 || cap.version < 72)
+        .chain(eth_capabilities_to_offer.iter())
         .chain(snap_capabilities.iter())
         .cloned()
         .collect();
@@ -1767,6 +1849,11 @@ where
     if state.l2_state.is_supported() {
         supported_capabilities.push(crate::rlpx::l2::SUPPORTED_BASED_CAPABILITIES[0].clone());
     }
+    supported_capabilities.sort_by(|a, b| {
+        a.protocol()
+            .cmp(b.protocol())
+            .then_with(|| a.version.cmp(&b.version))
+    });
     let hello_msg = Message::Hello(p2p::HelloMessage::new(
         supported_capabilities,
         PublicKey::from_secret_key(secp256k1::SECP256K1, &state.signer),
@@ -1785,6 +1872,7 @@ where
         Message::Hello(hello_message) => {
             let mut negotiated_eth_version = 0;
             let mut negotiated_snap_version = 0;
+            let mut negotiated_bsc_version = 0;
 
             trace!(
                 peer=%state.node,
@@ -1796,10 +1884,7 @@ where
             for cap in &hello_message.capabilities {
                 match cap.protocol() {
                     "eth" => {
-                        // Don't negotiate a version we didn't advertise: eth/72 is
-                        // only offered when blob sampling is enabled (see above).
-                        if SUPPORTED_ETH_CAPABILITIES.contains(cap)
-                            && (offer_eth72 || cap.version < 72)
+                        if eth_capabilities_to_offer.contains(cap)
                             && cap.version > negotiated_eth_version
                         {
                             negotiated_eth_version = cap.version;
@@ -1813,6 +1898,13 @@ where
                             && cap.version > negotiated_snap_version =>
                     {
                         negotiated_snap_version = cap.version;
+                    }
+                    "bsc"
+                        if extra_capabilities.contains(cap)
+                            && (cap.version == 1 || cap.version == 2)
+                            && cap.version > negotiated_bsc_version =>
+                    {
+                        negotiated_bsc_version = cap.version;
                     }
                     #[cfg(feature = "l2")]
                     "based"
@@ -1836,6 +1928,11 @@ where
             if negotiated_snap_version != 0 {
                 debug!("Negotiated snap version: snap/{}", negotiated_snap_version);
                 state.negotiated_snap_capability = Some(Capability::snap(negotiated_snap_version));
+            }
+
+            if negotiated_bsc_version != 0 {
+                debug!("Negotiated bsc version: bsc/{}", negotiated_bsc_version);
+                state.negotiated_bsc_capability = Some(Capability::bsc(negotiated_bsc_version));
             }
 
             state.node.version = Some(hello_message.client_id);
@@ -3493,6 +3590,37 @@ async fn handle_incoming_message(
         Message::L2(req) if peer_supports_l2 => {
             handle_based_capability_message(state, req).await?;
         }
+        Message::UpgradeStatus(upgrade) if peer_supports_eth => {
+            if let Some(hooks) = &state.chain_hooks {
+                hooks.on_peer_upgrade_status(
+                    state.node.node_id(),
+                    upgrade.disable_peer_tx_broadcast,
+                );
+            }
+        }
+        Message::NewBlockHashes(hashes) if peer_supports_eth => {
+            if let Some(hooks) = &state.chain_hooks {
+                hooks.on_new_block_hashes(
+                    state.node.node_id(),
+                    state.peer_connection.clone(),
+                    hashes,
+                );
+            }
+        }
+        Message::NewBlock(new_block) if peer_supports_eth => {
+            if let Some(hooks) = &state.chain_hooks {
+                hooks.on_new_block(
+                    state.node.node_id(),
+                    state.peer_connection.clone(),
+                    *new_block,
+                );
+            }
+        }
+        Message::BscSubprotocol(bsc_msg) if state.negotiated_bsc_capability.is_some() => {
+            if let Some(hooks) = &state.chain_hooks {
+                hooks.on_bsc_message(state.node.node_id(), state.peer_connection.clone(), bsc_msg);
+            }
+        }
         // Send response messages to the backend
         message @ Message::AccountRange(_)
         | message @ Message::StorageRanges(_)
@@ -4662,6 +4790,9 @@ pub(crate) mod tx_announcement_tests {
             capabilities: vec![],
             negotiated_eth_capability: Some(Capability::eth(eth_version)),
             negotiated_snap_capability: None,
+            negotiated_bsc_capability: None,
+            chain_hooks: None,
+            peer_connection: None,
             last_block_range_update_block: 0,
             requested_pooled_txs: HashMap::new(),
             requested_pooled_txs_72: HashMap::new(),

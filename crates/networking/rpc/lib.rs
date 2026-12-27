@@ -98,8 +98,9 @@ pub use makers::follow_makers;
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
     AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, AuthRpcShutdownHandle, BlockWorkerChannel,
-    BoundRpc, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners,
-    RpcRole, RpcStartupError, bind_api, bind_api_with_listeners, bind_listener,
+    BoundRpc, CustomRpcHandler, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP,
+    PreboundRpcListeners, Quotes, RpcRole, RpcStartupError, bind_api, bind_api_with_custom_handler,
+    bind_api_with_listeners, bind_listener, dispatch_builtin_request_value,
     probe_listener_available, serve_read_only_http_request, serve_read_only_http_request_with,
     start_api, start_block_executor,
 };

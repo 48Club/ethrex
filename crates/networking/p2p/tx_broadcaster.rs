@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,7 @@ use spawned_concurrency::{
 use tracing::{debug, error, trace};
 
 use crate::{
+    network::P2PChainHooks,
     peer_table::{PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         Message,
@@ -165,6 +166,7 @@ pub struct TxBroadcaster {
     // next_peer_idx (and therefore every PeerMask's width) grows unbounded with peer churn.
     free_indices: Vec<u32>,
     tx_broadcasting_time_interval: u64,
+    chain_hooks: Arc<RwLock<Option<Arc<dyn P2PChainHooks>>>>,
 }
 
 /// Per-tick precomputed view of a mempool transaction so hash, type, and ordinary canonical
@@ -249,12 +251,26 @@ pub async fn send_tx_hashes(
     send_tx_hash_views(&views, negotiated_eth, connection, peer_id, blockchain).await
 }
 
-#[actor(protocol = TxBroadcasterProtocol)]
+#[actor(protocol = TxBroadcasterProtocol, allow_shared_state)]
 impl TxBroadcaster {
     pub fn spawn(
         kademlia: PeerTable,
         blockchain: Arc<Blockchain>,
         tx_broadcasting_time_interval: u64,
+    ) -> Result<ActorRef<TxBroadcaster>, TxBroadcasterError> {
+        Self::spawn_with_hooks(
+            kademlia,
+            blockchain,
+            tx_broadcasting_time_interval,
+            Arc::new(RwLock::new(None)),
+        )
+    }
+
+    pub fn spawn_with_hooks(
+        kademlia: PeerTable,
+        blockchain: Arc<Blockchain>,
+        tx_broadcasting_time_interval: u64,
+        chain_hooks: Arc<RwLock<Option<Arc<dyn P2PChainHooks>>>>,
     ) -> Result<ActorRef<TxBroadcaster>, TxBroadcasterError> {
         debug!("Starting transaction broadcaster");
 
@@ -267,6 +283,7 @@ impl TxBroadcaster {
             next_peer_idx: 0,
             free_indices: Vec::new(),
             tx_broadcasting_time_interval,
+            chain_hooks,
         };
 
         Ok(state.spawn())
@@ -562,6 +579,9 @@ impl TxBroadcaster {
             return Ok(());
         }
         let mut peers = self.peer_table.get_connected_peers().await?;
+        if let Some(hooks) = self.chain_hooks.read().ok().and_then(|g| g.clone()) {
+            peers.retain(|(peer_id, _, _, _)| hooks.should_broadcast_txs_to_peer(*peer_id));
+        }
         let peer_sqrt = (peers.len() as f64).sqrt();
 
         // Precompute immutable per-tx metadata (hash, type, ordinary canonical length) once

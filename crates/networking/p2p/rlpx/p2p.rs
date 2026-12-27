@@ -164,6 +164,13 @@ impl Capability {
         }
     }
 
+    pub const fn bsc(version: u8) -> Self {
+        Capability {
+            protocol: pad_right(b"bsc"),
+            version,
+        }
+    }
+
     #[allow(clippy::expect_used, clippy::indexing_slicing)]
     pub fn protocol(&self) -> &str {
         let len = self

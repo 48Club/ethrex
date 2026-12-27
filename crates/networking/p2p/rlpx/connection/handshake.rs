@@ -128,6 +128,7 @@ pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    bsc_version: Arc<RwLock<Option<crate::rlpx::message::BscCapVersion>>>,
     awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 ) -> Result<
     (
@@ -161,6 +162,7 @@ pub(crate) async fn perform(
                 eth_version,
                 snap_version,
             )?
+            .with_bsc_version(bsc_version)
             .with_awaited_responses(Arc::clone(&awaited_responses));
             trace!(peer=%node, "Completed handshake as initiator");
             let peer_socket = Arc::new(stream);
@@ -190,6 +192,7 @@ pub(crate) async fn perform(
                 eth_version,
                 snap_version,
             )?
+            .with_bsc_version(bsc_version)
             .with_awaited_responses(Arc::clone(&awaited_responses));
             let node = Node::new(
                 peer_addr.ip(),
@@ -245,6 +248,9 @@ pub(crate) async fn perform(
             capabilities: vec![],
             negotiated_eth_capability: None,
             negotiated_snap_capability: None,
+            negotiated_bsc_capability: None,
+            chain_hooks: context.get_chain_hooks(),
+            peer_connection: None,
             last_block_range_update_block: 0,
             requested_pooled_txs: HashMap::new(),
             requested_pooled_txs_72: HashMap::new(),

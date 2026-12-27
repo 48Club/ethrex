@@ -88,7 +88,6 @@ impl StatusMessage68 {
     /// difficulty, and eth/69 (EIP-7642) drops the field.
     pub fn new(storage: &Store) -> Result<Self, PeerConnectionError> {
         let chain_config = storage.get_chain_config();
-        let total_difficulty = chain_config.terminal_total_difficulty.unwrap_or_default();
         let network_id = chain_config.chain_id;
 
         // These blocks must always be available
@@ -105,12 +104,13 @@ impl StatusMessage68 {
 
         let genesis = genesis_header.hash();
         let latest_block_hash = block_header.hash();
-        let fork_id = ForkId::new(
-            chain_config,
-            genesis_header,
-            block_header.timestamp,
-            latest_block,
-        );
+        let total_difficulty = match chain_config.terminal_total_difficulty {
+            Some(ttd) => ttd,
+            None => storage
+                .get_block_total_difficulty(latest_block_hash)?
+                .unwrap_or_default(),
+        };
+        let fork_id = storage.get_fork_id_sync()?;
 
         Ok(StatusMessage68 {
             eth_version: 68,

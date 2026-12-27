@@ -400,11 +400,12 @@ impl OpcodeHandler for OpCallHandler {
         // Defer `Code::clone()` past all gas/capacity/depth/precompile/OutOfFund checks with
         // zero extra `db.codes` hash probes.
         let is_precompile = !is_delegation_7702
-            && precompiles::is_precompile_with_moves(
+            && precompiles::is_precompile_with_moves_and_custom(
                 &code_address,
                 fork,
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
+                vm.db.custom_precompiles.as_deref(),
             );
         let bytecode = if bytecode_ref.is_none()
             || vm.current_call_frame.depth >= 1024
@@ -582,11 +583,12 @@ impl OpcodeHandler for OpCallCodeHandler {
         )?;
 
         let is_precompile = !is_delegation_7702
-            && precompiles::is_precompile_with_moves(
+            && precompiles::is_precompile_with_moves_and_custom(
                 &code_address,
                 fork,
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
+                vm.db.custom_precompiles.as_deref(),
             );
         let bytecode = if bytecode_ref.is_none()
             || vm.current_call_frame.depth >= 1024
@@ -747,11 +749,12 @@ impl OpcodeHandler for OpDelegateCallHandler {
         )?;
 
         let is_precompile = !is_delegation_7702
-            && precompiles::is_precompile_with_moves(
+            && precompiles::is_precompile_with_moves_and_custom(
                 &code_address,
                 fork,
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
+                vm.db.custom_precompiles.as_deref(),
             );
         let skip_code_clone = vm.current_call_frame.depth >= 1024 || is_precompile;
         let bytecode = if skip_code_clone {
@@ -902,11 +905,12 @@ impl OpcodeHandler for OpStaticCallHandler {
         )?;
 
         let is_precompile = !is_delegation_7702
-            && precompiles::is_precompile_with_moves(
+            && precompiles::is_precompile_with_moves_and_custom(
                 &address,
                 fork,
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
+                vm.db.custom_precompiles.as_deref(),
             );
         let skip_code_clone = vm.current_call_frame.depth >= 1024 || is_precompile;
         let bytecode = if skip_code_clone {
@@ -1626,6 +1630,20 @@ impl<'a> VM<'a> {
                 new_account_charged,
                 callcode_target,
             )?;
+        } else if self.env.prohibit_coinbase_execution
+            && ((is_static && code_address == self.env.coinbase)
+                || (!bytecode.as_ref().is_none_or(Code::is_empty)
+                    && code_address == self.env.coinbase))
+        {
+            if self.current_call_frame.stack.len() >= crate::constants::STACK_LIMIT {
+                return Err(ExceptionalHalt::StackOverflow.into());
+            }
+            self.refund_new_account_state_gas(new_account_charged)?;
+            self.current_call_frame.stack.push_zero()?;
+            if self.tracer.active {
+                self.tracer
+                    .exit_early(gas_limit, Some("coinbase execution prohibited".to_owned()))?;
+            }
         } else if bytecode.as_ref().is_none_or(Code::is_empty)
             && ((!should_transfer_value && value.is_zero())
                 || (should_transfer_value && code_address == to && callcode_target.is_none()))

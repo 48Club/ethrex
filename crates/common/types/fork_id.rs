@@ -39,7 +39,22 @@ impl ForkId {
         let genesis_hash = genesis_header.hash();
         let (block_number_based_forks, timestamp_based_forks) =
             chain_config.gather_forks(genesis_header);
+        Self::new_with_forks(
+            genesis_hash,
+            block_number_based_forks,
+            timestamp_based_forks,
+            head_timestamp,
+            head_block_number,
+        )
+    }
 
+    pub fn new_with_forks(
+        genesis_hash: BlockHash,
+        block_number_based_forks: Vec<u64>,
+        timestamp_based_forks: Vec<u64>,
+        head_timestamp: u64,
+        head_block_number: u64,
+    ) -> Self {
         let mut fork_next;
         let mut hasher = Hasher::new();
         // Calculate the starting checksum from the genesis hash
@@ -77,6 +92,25 @@ impl ForkId {
         let genesis_hash = genesis_header.hash();
         let (block_number_based_forks, timestamp_based_forks) =
             chain_config.gather_forks(genesis_header);
+        self.is_valid_with_forks(
+            remote,
+            latest_block_number,
+            head_timestamp,
+            genesis_hash,
+            block_number_based_forks,
+            timestamp_based_forks,
+        )
+    }
+
+    pub fn is_valid_with_forks(
+        &self,
+        remote: Self,
+        latest_block_number: u64,
+        head_timestamp: u64,
+        genesis_hash: BlockHash,
+        block_number_based_forks: Vec<u64>,
+        timestamp_based_forks: Vec<u64>,
+    ) -> bool {
 
         if remote.fork_hash == self.fork_hash {
             // validation rule #1: the remote must not announce a fork that already passed

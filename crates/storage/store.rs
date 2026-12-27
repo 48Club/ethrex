@@ -5002,6 +5002,10 @@ pub struct Store {
     /// every clone, so block import and the RPC see the same witnesses.
     witness_cache: Arc<WitnessCache>,
 
+    /// Optional custom `(block_forks, timestamp_forks)` schedules for EIP-2124 / EIP-6122
+    /// `ForkId` computation and validation on downstream chains (e.g. BNB Smart Chain).
+    custom_fork_schedules: Arc<OnceLock<(Vec<u64>, Vec<u64>)>>,
+
     /// What the forkchoice writes, kept in memory: recent canonical hashes, the safe and
     /// finalized numbers and the head last committed (see [`CanonicalChainCache`]).
     canonical: Arc<CanonicalChainCache>,
@@ -5806,6 +5810,83 @@ impl Store {
         let hash_key = block_hash.encode_to_vec();
         let header_value = BlockHeaderRLP::from(block_header).into_vec();
         self.write_async(HEADERS, hash_key, header_value).await
+    }
+
+    /// Persist cumulative total difficulty for `block_hash` in `MISC_VALUES`.
+    pub fn set_block_total_difficulty(
+        &self,
+        block_hash: BlockHash,
+        total_difficulty: U256,
+    ) -> Result<(), StoreError> {
+        let mut key = [0u8; 35];
+        key[..3].copy_from_slice(b"td:");
+        key[3..].copy_from_slice(block_hash.as_bytes());
+        let value = total_difficulty.to_big_endian();
+        let mut tx = self.backend.begin_write()?;
+        tx.put(MISC_VALUES, &key, &value)?;
+        tx.commit()
+    }
+
+    /// Retrieve cumulative total difficulty for `block_hash`, walking un-persisted buffered/recent
+    /// ancestors back to the nearest persisted ancestor (or genesis) and persisting intermediate
+    /// results so subsequent lookups are O(1).
+    pub fn get_block_total_difficulty(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<U256>, StoreError> {
+        let read_persisted_td = |hash: BlockHash| -> Result<Option<U256>, StoreError> {
+            let mut key = [0u8; 35];
+            key[..3].copy_from_slice(b"td:");
+            key[3..].copy_from_slice(hash.as_bytes());
+            let view = self.backend.begin_read()?;
+            Ok(view
+                .get(MISC_VALUES, &key)?
+                .filter(|bytes| bytes.len() == 32)
+                .map(|bytes| U256::from_big_endian(&bytes)))
+        };
+
+        if let Some(td) = read_persisted_td(block_hash)? {
+            return Ok(Some(td));
+        }
+
+        let mut chain_to_persist: Vec<(BlockHash, U256)> = Vec::new();
+        let mut cursor = block_hash;
+        let mut base_td: Option<U256> = None;
+
+        while base_td.is_none() {
+            if let Some(td) = read_persisted_td(cursor)? {
+                base_td = Some(td);
+                break;
+            }
+            let Some(header) = self.get_block_header_by_hash(cursor)? else {
+                return Ok(None);
+            };
+            if header.number == 0 {
+                base_td = Some(header.difficulty);
+                chain_to_persist.push((cursor, U256::zero()));
+                break;
+            }
+            chain_to_persist.push((cursor, header.difficulty));
+            cursor = header.parent_hash;
+        }
+
+        let mut acc = base_td.unwrap_or_default();
+        if !chain_to_persist.is_empty() {
+            let mut tx = self.backend.begin_write()?;
+            for (hash, diff) in chain_to_persist.into_iter().rev() {
+                acc = acc.saturating_add(diff);
+                let mut key = [0u8; 35];
+                key[..3].copy_from_slice(b"td:");
+                key[3..].copy_from_slice(hash.as_bytes());
+                let val = acc.to_big_endian();
+                tx.put(MISC_VALUES, &key, &val)?;
+            }
+            // Read-only stores skip write persistence gracefully.
+            if !self.read_only {
+                let _ = tx.commit();
+            }
+        }
+        Ok(Some(acc))
     }
 
     /// Add a batch of block headers synchronously (safe to invoke from `tokio::task::spawn_blocking`).
@@ -12070,6 +12151,7 @@ impl Store {
             journal_pruning_paused,
             sync_status_changed,
             witness_cache: Arc::default(),
+            custom_fork_schedules: Arc::default(),
             canonical,
             background_threads: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -12775,12 +12857,31 @@ impl Store {
         Ok(Some(account_state))
     }
 
-    pub async fn get_fork_id(&self) -> Result<ForkId, StoreError> {
+    /// Registers custom deduplicated & sorted `(block_forks, timestamp_forks)` lists used
+    /// whenever this `Store` (or any clone of it) computes or validates EIP-2124 / EIP-6122
+    /// [`ForkId`] values.
+    pub fn set_custom_fork_schedules(&self, block_forks: Vec<u64>, timestamp_forks: Vec<u64>) {
+        let _ = self
+            .custom_fork_schedules
+            .set((block_forks, timestamp_forks));
+    }
+
+    pub fn get_fork_id_sync(&self) -> Result<ForkId, StoreError> {
         let chain_config = self.get_chain_config();
         let genesis_header = self
             .load_block_header(0)?
             .ok_or(StoreError::MissingEarliestBlockNumber)?;
         let block_header = self.latest_block_header.get();
+
+        if let Some((block_forks, timestamp_forks)) = self.custom_fork_schedules.get() {
+            return Ok(ForkId::new_with_forks(
+                genesis_header.hash(),
+                block_forks.clone(),
+                timestamp_forks.clone(),
+                block_header.timestamp,
+                block_header.number,
+            ));
+        }
 
         Ok(ForkId::new(
             chain_config,
@@ -12788,6 +12889,51 @@ impl Store {
             block_header.timestamp,
             block_header.number,
         ))
+    }
+
+    pub fn is_fork_id_valid(&self, remote_fork_id: &ForkId) -> Result<bool, StoreError> {
+        let chain_config = self.get_chain_config();
+        let genesis_header = self
+            .load_block_header(0)?
+            .ok_or(StoreError::Custom("Latest block not in DB".to_string()))?;
+        let block_header = self.latest_block_header.get();
+
+        if let Some((block_forks, timestamp_forks)) = self.custom_fork_schedules.get() {
+            let genesis_hash = genesis_header.hash();
+            let local_fork_id = ForkId::new_with_forks(
+                genesis_hash,
+                block_forks.clone(),
+                timestamp_forks.clone(),
+                block_header.timestamp,
+                block_header.number,
+            );
+            return Ok(local_fork_id.is_valid_with_forks(
+                remote_fork_id.clone(),
+                block_header.number,
+                block_header.timestamp,
+                genesis_hash,
+                block_forks.clone(),
+                timestamp_forks.clone(),
+            ));
+        }
+
+        let local_fork_id = ForkId::new(
+            chain_config,
+            genesis_header.clone(),
+            block_header.timestamp,
+            block_header.number,
+        );
+        Ok(local_fork_id.is_valid(
+            remote_fork_id.clone(),
+            block_header.number,
+            block_header.timestamp,
+            chain_config,
+            genesis_header,
+        ))
+    }
+
+    pub async fn get_fork_id(&self) -> Result<ForkId, StoreError> {
+        self.get_fork_id_sync()
     }
 
     pub async fn get_code_by_account_address(
@@ -13895,7 +14041,8 @@ impl Store {
         // Store genesis block
         info!(hash = %genesis_hash, "Storing genesis block");
 
-        self.add_block(genesis_block).await?;
+        self.add_block(genesis_block.clone()).await?;
+        self.set_block_total_difficulty(genesis_hash, genesis_block.header.difficulty)?;
         self.update_earliest_block_number(genesis_block_number)
             .await?;
         // A new database tracks its history bounds from the first block, so it has none

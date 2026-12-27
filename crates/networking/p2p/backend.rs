@@ -42,25 +42,5 @@ pub fn validate_status<ST: StatusMessage>(
 
 /// Validates the fork id from a remote node is valid.
 pub fn is_fork_id_valid(storage: &Store, remote_fork_id: &ForkId) -> Result<bool, StoreError> {
-    let chain_config = storage.get_chain_config();
-    let genesis_header = storage
-        .get_block_header(0)?
-        .ok_or(StoreError::Custom("Latest block not in DB".to_string()))?;
-    let latest_block_number = storage.get_latest_block_number()?;
-    let latest_block_header = storage
-        .get_block_header(latest_block_number)?
-        .ok_or(StoreError::Custom("Latest block not in DB".to_string()))?;
-    let local_fork_id = ForkId::new(
-        chain_config,
-        genesis_header.clone(),
-        latest_block_header.timestamp,
-        latest_block_number,
-    );
-    Ok(local_fork_id.is_valid(
-        remote_fork_id.clone(),
-        latest_block_number,
-        latest_block_header.timestamp,
-        chain_config,
-        genesis_header,
-    ))
+    storage.is_fork_id_valid(remote_fork_id)
 }

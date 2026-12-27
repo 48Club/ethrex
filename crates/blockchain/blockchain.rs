@@ -4380,6 +4380,40 @@ pub struct DeepReorgHold {
 /// Effectively just rejects zero-tip transactions at admission.
 pub const DEFAULT_MIN_TIP_WEI: u64 = 1;
 
+/// Extension hook allowing downstream non-PoS / PoSA clients (e.g. `ethrex-bsc` for BNB Smart
+/// Chain) to supply consensus header/body validation, custom 3-phase block execution, and EVM
+/// database configuration (custom precompiles) without modifying core L1/L2 paths.
+pub trait ChainExtension: std::fmt::Debug + Send + Sync {
+    /// Validate `block` pre-execution against `parent_header` and `chain_config` (replacing
+    /// Ethereum PoS `validate_block_pre_execution`).
+    fn validate_block_pre_execution(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Result<(), InvalidBlockError>;
+
+    /// Execute `block` on `db` (built over `parent_header` state), returning receipts and block
+    /// gas used.
+    fn execute_block(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        db: &mut ethrex_vm::GeneralizedDatabase,
+        crypto: &dyn Crypto,
+    ) -> Result<BlockExecutionResult, EvmError>;
+
+    /// Whether post-execution validation should skip standard Ethereum EIP-7685 `requests_hash`
+    /// comparison (e.g. on BSC Prague+, where `requests_hash` may carry a BEP-675 builder tag).
+    fn skip_standard_requests_hash_validation(&self) -> bool {
+        false
+    }
+
+    /// Configure an [`Evm`] instance created by [`Blockchain::new_evm`] (used by RPC simulations,
+    /// `eth_call`, `eth_estimateGas`, and traces).
+    fn configure_evm(&self, _evm: &mut Evm, _store: &Store) {}
+}
+
 /// Configuration options for the blockchain.
 #[derive(Debug, Clone)]
 pub struct BlockchainOptions {
@@ -4471,6 +4505,8 @@ pub struct BlockchainOptions {
     /// spawning it is both cheaper and simpler than plumbing a `JoinHandle`
     /// through `PrewarmHandle` to join it. See `for_test_harness`.
     pub mempool_prewarm_enabled: bool,
+    /// Optional downstream chain consensus & block execution extension (e.g. Parlia/BSC).
+    pub chain_extension: Option<Arc<dyn ChainExtension>>,
 }
 
 impl Default for BlockchainOptions {
@@ -4495,6 +4531,7 @@ impl Default for BlockchainOptions {
             max_reorg_depth: None,
             gap_admit_occupancy_threshold: DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD,
             mempool_prewarm_enabled: true,
+            chain_extension: None,
         }
     }
 }
@@ -5467,18 +5504,34 @@ impl Blockchain {
         let chain_config = self.storage.get_chain_config();
 
         // Validate the block pre-execution
-        validate_block_pre_execution(block, &parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
+        if let Some(ext) = &self.options.chain_extension {
+            ext.validate_block_pre_execution(block, &parent_header, &chain_config)?;
+        } else {
+            validate_block_pre_execution(
+                block,
+                &parent_header,
+                &chain_config,
+                ELASTICITY_MULTIPLIER,
+            )?;
+        }
         self.validate_l1_transaction_types(block)?;
         validate_block_body(&block.header, &block.body, &NativeCrypto)
             .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
 
-        let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
+        let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header.clone())?;
         let mut vm = match fee_config {
             Some(_) => self.new_evm_pooled(vm_db, fee_config)?,
             None => self.new_evm(vm_db)?,
         };
 
-        let (execution_result, bal) = vm.execute_block(block)?;
+        let (execution_result, bal) = if let Some(ext) = &self.options.chain_extension {
+            (
+                ext.execute_block(block, &parent_header, &mut vm.db, vm.crypto.as_ref())?,
+                None,
+            )
+        } else {
+            vm.execute_block(block)?
+        };
         let account_updates = vm.get_state_transitions()?;
 
         // Validate execution went alright
@@ -5496,7 +5549,14 @@ impl Blockchain {
             &execution_result.receipts,
             &NativeCrypto,
         )?;
-        validate_requests_hash(&block.header, &chain_config, &execution_result.requests)?;
+        if !self
+            .options
+            .chain_extension
+            .as_ref()
+            .is_some_and(|ext| ext.skip_standard_requests_hash_validation())
+        {
+            validate_requests_hash(&block.header, &chain_config, &execution_result.requests)?;
+        }
         validate_burned_fees(&block.header, &chain_config, execution_result.burned_fees)?;
         if let Some(bal) = &bal {
             validate_block_access_list_hash(
@@ -5570,12 +5630,16 @@ impl Blockchain {
 
         // Validate the block pre-execution (using the RLP size structurally bound to `sized_block`
         // when available, avoiding a serial O(N) tx walk on Core 0 for Osaka's `MAX_RLP_BLOCK_SIZE`).
-        validate_sized_block_pre_execution(
-            sized_block,
-            parent_header,
-            &chain_config,
-            ELASTICITY_MULTIPLIER,
-        )?;
+        if let Some(ext) = &self.options.chain_extension {
+            ext.validate_block_pre_execution(block, parent_header, &chain_config)?;
+        } else {
+            validate_sized_block_pre_execution(
+                sized_block,
+                parent_header,
+                &chain_config,
+                ELASTICITY_MULTIPLIER,
+            )?;
+        }
         self.validate_l1_transaction_types(block)?;
         match body_check {
             BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
@@ -5715,12 +5779,15 @@ impl Blockchain {
         // nothing an earlier transaction changed. Witness collection executes every
         // transaction itself: a result taken from the warmer was read beneath the witness
         // log, which would miss those reads. The warmer still runs, filling the cache.
-        let warmed_owned =
-            (cfg!(feature = "rayon") && bal.is_none() && !collect_witness).then(|| {
-                Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
-                    block.body.transactions.len(),
-                ))
-            });
+        let warmed_owned = (cfg!(feature = "rayon")
+            && bal.is_none()
+            && !collect_witness
+            && self.options.chain_extension.is_none())
+        .then(|| {
+            Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
+                block.body.transactions.len(),
+            ))
+        });
         let warmed = warmed_owned.as_deref();
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
@@ -5784,7 +5851,9 @@ impl Blockchain {
 
         let signals = Arc::new(PipelineSignals {
             cancelled: AtomicBool::new(false),
-            warming_done: WarmingSignal::new(!cfg!(feature = "rayon")),
+            warming_done: WarmingSignal::new(
+                !cfg!(feature = "rayon") || self.options.chain_extension.is_some(),
+            ),
             queue_length: AtomicUsize::new(0),
         });
         #[cfg(feature = "rayon")]
@@ -6020,12 +6089,17 @@ impl Blockchain {
             #[cfg(feature = "rayon")]
             let v2_prefetch_bridge = (self.storage.is_inline_merkle_v2()
                 && !collect_witness
-                && !merkleizes_synthesized_updates)
+                && !merkleizes_synthesized_updates
+                && self.options.chain_extension.is_none())
                 .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
             // The warmer reads the shared cache directly, beneath any witness log.
             #[cfg(feature = "rayon")]
-            let mut warm_handle = Some(
-                (|| -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
+            let mut warm_handle = self
+                .options
+                .chain_extension
+                .is_none()
+                .then(
+                || -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
                     let job = WarmerCoordJob {
                         storage: self.storage.clone(),
                         parent_state_root: parent_trie_ctx.state_root(),
@@ -6076,7 +6150,7 @@ impl Blockchain {
                         busy: None,
                         fallback_handle: Some(fallback),
                     })
-                })(),
+                },
             )
             .transpose()?;
 
@@ -6246,14 +6320,40 @@ impl Blockchain {
                         .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
                     let telemetry_active = self.telemetry_active();
                     let exec_start_instant = telemetry_active.then(Instant::now);
-                    let result = vm.execute_block_pipeline_compact(
-                        block,
-                        tx,
-                        &signals.queue_length,
-                        bal,
-                        bal_parallel_exec_enabled,
-                        warmed,
-                    );
+                    let result = if let Some(ext) = &self.options.chain_extension {
+                        let exec_res = ext.execute_block(
+                            block,
+                            parent_header,
+                            &mut vm.db,
+                            vm.crypto.as_ref(),
+                        );
+                        match exec_res {
+                            Ok(res) => {
+                                if let Some(merkleizer_tx) = tx {
+                                    let batch = vm
+                                        .db
+                                        .get_state_transitions_compact()
+                                        .map_err(EvmError::from)?;
+                                    if !batch.is_empty() {
+                                        signals.queue_length.fetch_add(1, Ordering::Relaxed);
+                                        let _ = merkleizer_tx.send(batch);
+                                    }
+                                    drop(merkleizer_tx);
+                                }
+                                Ok((res, None))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        vm.execute_block_pipeline_compact(
+                            block,
+                            tx,
+                            &signals.queue_length,
+                            bal,
+                            bal_parallel_exec_enabled,
+                            warmed,
+                        )
+                    };
                     let vm_exec_end_instant = telemetry_active.then(Instant::now);
                     let vm_exec_bounds = exec_start_instant.zip(vm_exec_end_instant);
                     #[cfg(feature = "rayon")]
@@ -6294,11 +6394,18 @@ impl Blockchain {
                             &NativeCrypto,
                         )?;
                     }
-                    validate_requests_hash(
-                        &block.header,
-                        &chain_config,
-                        &execution_result.requests,
-                    )?;
+                    if !self
+                        .options
+                        .chain_extension
+                        .as_ref()
+                        .is_some_and(|ext| ext.skip_standard_requests_hash_validation())
+                    {
+                        validate_requests_hash(
+                            &block.header,
+                            &chain_config,
+                            &execution_result.requests,
+                        )?;
+                    }
                     validate_burned_fees(
                         &block.header,
                         &chain_config,
@@ -12843,7 +12950,11 @@ impl Blockchain {
     }
 
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
-        new_evm(&self.options.r#type, vm_db)
+        let mut evm = new_evm(&self.options.r#type, vm_db)?;
+        if let Some(ext) = &self.options.chain_extension {
+            ext.configure_evm(&mut evm, &self.storage);
+        }
+        Ok(evm)
     }
 
     /// `fee_config` is the one an L2 block was produced with, if it isn't this node's current one.
@@ -12853,10 +12964,17 @@ impl Blockchain {
         fee_config: Option<FeeConfig>,
     ) -> Result<Evm, EvmError> {
         let Some(fee_config) = fee_config else {
-            return new_evm_pooled(&self.options.r#type, vm_db);
+            let mut evm = new_evm_pooled(&self.options.r#type, vm_db)?;
+            if let Some(ext) = &self.options.chain_extension {
+                ext.configure_evm(&mut evm, &self.storage);
+            }
+            return Ok(evm);
         };
         let mut evm = Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?;
         attach_stateless_validator(&mut evm);
+        if let Some(ext) = &self.options.chain_extension {
+            ext.configure_evm(&mut evm, &self.storage);
+        }
         Ok(evm)
     }
 
