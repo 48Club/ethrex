@@ -4,6 +4,18 @@
 
 # ethrex
 
+> **48Club BNB Smart Chain Fork (`48Club/ethrex`, branch `bsc`)**
+>
+> **[48Club](https://48.club)** maintains this minimal fork of [`lambdaclass/ethrex`](https://github.com/lambdaclass/ethrex) as the base execution, storage, networking, and RPC engine for **[`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc)** — an open-source Rust BNB Smart Chain (BSC) client structured after [`bnb-chain/reth`](https://github.com/bnb-chain/reth) + [`bnb-chain/reth-bsc`](https://github.com/bnb-chain/reth-bsc).
+>
+> - **Want to run a BNB Smart Chain node?** Go directly to **[`48Club/ethrex-bsc`](https://github.com/48Club/ethrex-bsc)** for full build instructions, Mainnet `SnapSync` usage guide, and live Mainnet benchmarks against `go-bsc`.
+> - **Scope of this fork (`bsc` branch)**: Carries only minimal (~2.5k LOC), zero-overhead-when-disabled downstream extension hooks so upstream `lambdaclass/ethrex` updates can be merged cleanly:
+>   - `ChainExtension` & `Environment` hooks for custom block execution, Parlia system transactions (`is_bsc_system_tx`), `SYSTEM_ADDRESS` fee sink, Pasteur coinbase execution prohibition, and EIP-7702 authority rules;
+>   - `CustomPrecompiles` & `StatefulPrecompileHost` in `ethrex-levm` (powering BSC `0x64..0x70`, Haber `0x100`, and Jenner BEP-702 `CAS20` stateful precompiles);
+>   - `CustomRpcHandler` (including zero-DOM synchronous `handle_raw_sync`) in `ethrex-rpc`;
+>   - `P2PChainHooks`, `bsc/1` & `bsc/2` RLPx capability framing, `UpgradeStatus` (`0x0b`), sub-second `SnapSync` pivot timing, and beacon-less canonical head tracking in `ethrex-p2p`;
+>   - Opt-in 32 KiB Zstd RocksDB state-trie/bytecode compression and `set_flatkeyvalue_disabled` storage controls in `ethrex-storage`.
+
 A minimalist, fast, formally verified, and ZK-native Ethereum client written in Rust.
 
 [![Telegram Chat][tg-badge]][tg-url]
