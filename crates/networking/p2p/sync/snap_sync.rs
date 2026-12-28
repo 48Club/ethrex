@@ -8482,11 +8482,18 @@ async fn fetch_pivot_update_candidate(
 
     // We multiply the estimation by 0.9 in order to account for missing slots (~9% in tesnets)
     #[allow(clippy::as_conversions)] // f64 MISSING_SLOTS_PERCENTAGE heuristic estimate
-    let estimated_blocks = ((current_unix_time()
-        .saturating_sub(block_timestamp)
-        .checked_div(*SECONDS_PER_BLOCK)
-        .unwrap_or(0)) as f64
-        * MISSING_SLOTS_PERCENTAGE) as u64;
+    let estimated_blocks = {
+        let elapsed_secs = current_unix_time().saturating_sub(block_timestamp);
+        let raw_blocks = if let Some(block_time_ms) = crate::snap::constants::snap_block_time_ms() {
+            elapsed_secs
+                .saturating_mul(1_000)
+                .checked_div(block_time_ms)
+                .unwrap_or(0)
+        } else {
+            elapsed_secs.checked_div(*SECONDS_PER_BLOCK).unwrap_or(0)
+        };
+        (raw_blocks as f64 * MISSING_SLOTS_PERCENTAGE) as u64
+    };
     let new_pivot_block_number = block_number.saturating_add(estimated_blocks);
     // Prefer the block `PIVOT_DISTANCE` below the consensus client's latest forkchoice
     // head as the new pivot. The estimate above assumes blocks were produced every slot
@@ -8859,6 +8866,7 @@ async fn commit_pivot_update(
     }
 
     peers.peer_table.record_success(peer_id)?;
+    peers.snap_scheduler.clear_cooldowns_on_pivot_update();
     #[cfg(feature = "metrics")]
     ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
     info!("Snap sync pivot updated to block {}", pivot.number);
@@ -9138,6 +9146,12 @@ pub fn calculate_staleness_timestamp(timestamp: u64) -> u64 {
 /// time is not the mainnet 12s.
 #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn staleness_window() -> u64 {
+    if let Some(block_time_ms) = crate::snap::constants::snap_block_time_ms() {
+        // Rotate ~16 blocks before standard full-node peers evict their `SNAP_LIMIT` (128-block)
+        // in-memory trie ring (e.g. `112 * 450ms = 50s` vs `128 * 450ms = 57.6s` on BSC Fermi).
+        let usable_blocks = (*SNAP_LIMIT as u64).saturating_sub(16).max(16);
+        return (usable_blocks.saturating_mul(block_time_ms) / 1_000).max(10);
+    }
     (*SNAP_LIMIT as u64) * *SECONDS_PER_BLOCK
 }
 

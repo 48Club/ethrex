@@ -959,6 +959,20 @@ impl SnapPeerScheduler {
         }
         summary
     }
+
+    /// Resets transient empty-response/timeout cooldowns on non-banned peers when SnapSync
+    /// rotates to a fresh pivot block (peers that dropped the expiring 128-block-old pivot
+    /// typically still serve the newly selected pivot at full speed).
+    pub fn clear_cooldowns_on_pivot_update(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for stats in inner.peers.values_mut() {
+            if !stats.is_banned(now) {
+                stats.cooldown_until = None;
+                stats.timeout_or_empty_streak = 0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -260,3 +260,18 @@ lazy_static::lazy_static! {
     pub static ref MIN_FULL_BLOCKS: u64 = MIN_FULL_BLOCKS_DEFAULT;
     pub static ref SECONDS_PER_BLOCK: u64 = SECONDS_PER_BLOCK_DEFAULT;
 }
+
+static SNAP_BLOCK_TIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Configures the chain's active block interval in milliseconds for sub-second chains (e.g.
+/// `450` ms on BSC Fermi) so SnapSync pivot staleness and block-advance estimates match the
+/// peer network's 128-block in-memory state retention window.
+pub fn set_snap_block_time_ms(ms: u64) {
+    SNAP_BLOCK_TIME_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the configured millisecond block interval override, if non-zero.
+pub fn snap_block_time_ms() -> Option<u64> {
+    let v = SNAP_BLOCK_TIME_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (v > 0).then_some(v)
+}
