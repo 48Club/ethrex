@@ -231,7 +231,9 @@ impl SyncManager {
         // use merge_netsplit_block as threshold to avoid false positives in hive tests.
         let latest_block = store.get_latest_block_number().unwrap_or(0);
         let chain_config = store.get_chain_config();
-        let is_synced = if chain_config.terminal_total_difficulty_passed {
+        let is_synced = if chain_config.terminal_total_difficulty_passed
+            || blockchain.options.chain_extension.is_some()
+        {
             latest_block > 0
         } else if let Some(merge_block) = chain_config.merge_netsplit_block {
             latest_block > merge_block
