@@ -71,10 +71,17 @@ impl Hook for DefaultHook {
                 return Err(TxValidationError::InsufficientAccountFunds.into());
             }
             sender_split.mark_mut_with_journal(sender_address, &mut vm.state_journal);
-            let new_nonce = sender_nonce
-                .checked_add(1)
-                .ok_or(TxValidationError::NonceIsMax)?;
-            sender_split.account.info.nonce = new_nonce;
+            if !vm.env.disable_balance_check && !value.is_zero() {
+                sender_split.account.info.balance = sender_balance
+                    .checked_sub(value)
+                    .ok_or(TxValidationError::InsufficientAccountFunds)?;
+            }
+            if !vm.env.disable_nonce_check {
+                let new_nonce = sender_nonce
+                    .checked_add(1)
+                    .ok_or(TxValidationError::NonceIsMax)?;
+                sender_split.account.info.nonce = new_nonce;
+            }
             let mut intrinsic = vm.get_intrinsic_gas()?;
             intrinsic.regular = 0;
             intrinsic.state = 0;
@@ -449,7 +456,7 @@ impl Hook for DefaultHook {
         }
 
         if vm.env.is_bsc_system_tx {
-            if !ctx_result.is_success() {
+            if !ctx_result.is_success() && !vm.env.disable_balance_check {
                 undo_value_transfer(vm)?;
             }
             vm.substate.refunded_gas = 0;

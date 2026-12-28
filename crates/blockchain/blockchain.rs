@@ -18201,6 +18201,12 @@ pub fn validate_state_root(
     if new_state_root == block_header.state_root {
         Ok(())
     } else {
+        warn!(
+            block = block_header.number,
+            expected = %format!("{:#x}", block_header.state_root),
+            computed = %format!("{:#x}", new_state_root),
+            "State root mismatch after block execution"
+        );
         Err(ChainError::InvalidBlock(
             InvalidBlockError::StateRootMismatch,
         ))
