@@ -2006,6 +2006,7 @@ async fn bind_api_inner(
 
     let bound_blockchain = Arc::clone(&service_context.blockchain);
     let bound_syncmanager = service_context.syncer.clone();
+    let monitor_beacon_liveness = service_context.custom_rpc_handler.is_none();
     Ok(BoundRpc {
         http: (http_listener, http_router),
         authrpc: (authrpc_listener, authrpc_router),
@@ -2018,6 +2019,7 @@ async fn bind_api_inner(
         cancel_token,
         blockchain: bound_blockchain,
         syncmanager: bound_syncmanager,
+        monitor_beacon_liveness,
     })
 }
 
@@ -2425,6 +2427,7 @@ pub struct BoundRpc {
     /// Notified once Auth-RPC is bound and actively serving so startup warm-start can begin.
     blockchain: Arc<Blockchain>,
     syncmanager: Option<Arc<SyncManager>>,
+    monitor_beacon_liveness: bool,
 }
 
 impl BoundRpc {
@@ -2468,25 +2471,27 @@ impl BoundRpc {
         // Auth-RPC handler's sender drops at shutdown.
         let cancel_token = self.cancel_token;
         let mut timer_receiver = self.consensus_receiver;
-        let consensus_cancel = cancel_token.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    result = timeout(Duration::from_secs(30), timer_receiver.changed()) => {
-                        match result {
-                            Err(_elapsed) => {
-                                warn!(
-                                    "No messages from the consensus layer. Is the consensus client running?"
-                                );
+        if self.monitor_beacon_liveness {
+            let consensus_cancel = cancel_token.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        result = timeout(Duration::from_secs(30), timer_receiver.changed()) => {
+                            match result {
+                                Err(_elapsed) => {
+                                    warn!(
+                                        "No messages from the consensus layer. Is the consensus client running?"
+                                    );
+                                }
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => break,
                             }
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break,
                         }
+                        _ = consensus_cancel.cancelled() => break,
                     }
-                    _ = consensus_cancel.cancelled() => break,
                 }
-            }
-        });
+            });
+        }
 
         let config = HttpServerConfig::default();
         let (http_listener, http_router) = self.http;
