@@ -95,6 +95,7 @@ pub use backend::pure_rust_history::{
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "rocksdb")]
 pub use backend::rocksdb::set_rocksdb_state_zstd_compression;
+pub use store::set_flatkeyvalue_disabled;
 #[cfg(feature = "ethrexdb")]
 pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
 pub use checkpoint_worker::{CheckpointPauseGuard, ExtendedBlockGuard};

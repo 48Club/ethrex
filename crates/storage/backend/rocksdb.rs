@@ -4515,6 +4515,14 @@ impl StorageBackend for RocksDBBackend {
         }
         Ok(())
     }
+
+    fn compact_table(&self, table: &'static str) -> Result<(), StoreError> {
+        if let Some(cf) = self.db.cf_handle_fast(table) {
+            let _ = self.db.flush_cf(cf.as_cf());
+            self.db.compact_range_cf(cf.as_cf());
+        }
+        Ok(())
+    }
 }
 
 /// Read-only view for RocksDB

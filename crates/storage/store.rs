@@ -26648,6 +26648,28 @@ fn fkv_wait_for_continue(
     }
 }
 
+static FLATKEYVALUE_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables (or re-enables) background `ACCOUNT_FLATKEYVALUE` / `STORAGE_FLATKEYVALUE`
+/// generation, avoiding ~250+ GiB of secondary flat-state duplication on large chains such as
+/// BNB Smart Chain when running directly over the in-memory flat state cache + Zstd trie.
+/// Can also be overridden at runtime via `ETHREX_FLATKEYVALUE=0|1|false|true`.
+pub fn set_flatkeyvalue_disabled(disabled: bool) {
+    FLATKEYVALUE_DISABLED.store(disabled, Ordering::Release);
+}
+
+fn is_flatkeyvalue_disabled() -> bool {
+    if let Ok(raw) = std::env::var("ETHREX_FLATKEYVALUE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" | "disabled" => return true,
+            "1" | "true" | "on" | "yes" | "enabled" => return false,
+            _ => {}
+        }
+    }
+    FLATKEYVALUE_DISABLED.load(Ordering::Acquire)
+}
+
 // NOTE: we don't receive `Store` here to avoid cyclic dependencies
 // with the other end of `control_rx`
 #[allow(clippy::too_many_arguments)]
@@ -26662,6 +26684,46 @@ fn flatkeyvalue_generator(
     fkv_rebuild_required: &std::sync::atomic::AtomicBool,
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
+    if is_flatkeyvalue_disabled() {
+        loop {
+            let clear_res: Result<(), StoreError> = (|| {
+                let _gen_guard = FkvTableGenGuard::enter(fkv_table_gen);
+                fkv_wipe_clean.store(false, Ordering::SeqCst);
+                fkv_legacy_allowed.store(false, Ordering::SeqCst);
+                fkv_complete.store(false, Ordering::SeqCst);
+                *last_computed_fkv
+                    .write()
+                    .map_err(|_| StoreError::LockError)? = Vec::new();
+                {
+                    let mut pre_tx = backend.begin_write()?;
+                    pre_tx.delete(MISC_VALUES, "last_written".as_bytes())?;
+                    pre_tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)?;
+                    pre_tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY)?;
+                    pre_tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?;
+                    pre_tx.commit()?;
+                }
+                clear_flat_table_interruptible(backend.as_ref(), ACCOUNT_FLATKEYVALUE, control_rx)?;
+                clear_flat_table_interruptible(backend.as_ref(), STORAGE_FLATKEYVALUE, control_rx)?;
+                Ok(())
+            })();
+            match clear_res {
+                Ok(()) => break,
+                Err(StoreError::PivotChanged) => {
+                    if !fkv_wait_for_continue(control_rx)? {
+                        return Ok(());
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fkv_generator_active.store(false, Ordering::SeqCst);
+        let _ = backend.compact_table(ACCOUNT_FLATKEYVALUE);
+        let _ = backend.compact_table(STORAGE_FLATKEYVALUE);
+        info!("FlatKeyValue disabled; cleared partial flat tables and parked generator.");
+        while control_rx.recv().is_ok() {}
+        return Ok(());
+    }
+
     info!("Generation of FlatKeyValue started.");
 
     'rebuild: loop {

@@ -1159,6 +1159,11 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Flushes and compacts a single column family/table to reclaim deleted ranges.
+    fn compact_table(&self, _table: &'static str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Returns per-column-family and DB-wide RocksDB observability stats, or
     /// `None` for backends that don't expose them (e.g. in-memory).
     fn db_stats(&self) -> Option<RocksDbStats> {
