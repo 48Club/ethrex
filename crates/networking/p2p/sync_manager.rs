@@ -886,6 +886,11 @@ impl SyncManager {
         self.syncer.try_lock().is_err()
     }
 
+    /// Returns true if initial snap sync mode is still enabled (prior to snap-to-full transition).
+    pub fn is_snap_enabled(&self) -> bool {
+        self.snap_enabled.load(Ordering::Acquire)
+    }
+
     /// Keeps this manager from starting sync cycles for as long as the returned guard
     /// lives, for the fuzz harness, which has no peers to sync from: a cycle would only
     /// run through its retries and outlive the input that started it. `None` if a cycle

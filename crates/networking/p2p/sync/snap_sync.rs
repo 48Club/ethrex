@@ -2169,13 +2169,12 @@ async fn sequential_snap(
             || store.is_snap_recovery_in_progress()?;
         let can_fallback =
             should_fallback_to_full_sync(&store, true, target_hdr.number, recovery_active)?
-                && (!store.is_inline_merkle_v2()
-                    || can_fallback_to_full_sync(
-                        &store,
-                        sync_head,
-                        target_hdr.number,
-                        recovery_active,
-                    )?);
+                && can_fallback_to_full_sync(
+                    &store,
+                    sync_head,
+                    target_hdr.number,
+                    recovery_active,
+                )?;
         if can_fallback {
             if store.is_canonical_wal_sync_pending() {
                 // A prior snap pivot publication committed to RocksDB memtables but failed WAL
@@ -2587,8 +2586,7 @@ async fn sequential_snap(
             sync_head_found,
             fallback_height,
             recovery_active,
-        )? && (!store.is_inline_merkle_v2()
-            || can_fallback_to_full_sync(&store, anchor_hash, fallback_height, recovery_active)?);
+        )? && can_fallback_to_full_sync(&store, anchor_hash, fallback_height, recovery_active)?;
         if can_fallback {
             // Revalidate authoritative epoch, recovery state, and short-chain eligibility under
             // `Store::lock_fcu` before flipping sync mode so a higher target restored during
