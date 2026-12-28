@@ -995,6 +995,22 @@ pub struct RpcApiContext {
 /// or add custom JSON-RPC namespaces (`parlia_*`, `miner_*`, BSC `eth_*` extensions, etc.)
 /// before built-in dispatch.
 pub trait CustomRpcHandler: Send + Sync {
+    /// Optional synchronous fast-path returning pre-serialized JSON result bytes (`RpcOutput::Raw`),
+    /// avoiding `Box::pin` future allocation and intermediate `serde_json::Value` DOM construction.
+    fn handle_raw_sync(
+        &self,
+        _req: &RpcRequest,
+        _context: &RpcApiContext,
+    ) -> Option<Result<bytes::Bytes, RpcErr>> {
+        None
+    }
+
+    /// Fast predicate indicating whether [`Self::handle`] may intercept `method`. When `false`,
+    /// `dispatch_public_request` skips allocating the boxed async future altogether.
+    fn may_intercept_async(&self, _method: &str) -> bool {
+        true
+    }
+
     fn handle<'a>(
         &'a self,
         req: &'a RpcRequest,
@@ -4848,10 +4864,15 @@ pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
     context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
-    if let Some(custom) = &context.custom_rpc_handler
-        && let Some(res) = custom.handle(req, context).await
-    {
-        return res.map(RpcOutput::Value);
+    if let Some(custom) = &context.custom_rpc_handler {
+        if let Some(res) = custom.handle_raw_sync(req, context) {
+            return res.map(RpcOutput::Raw);
+        }
+        if custom.may_intercept_async(&req.method)
+            && let Some(res) = custom.handle(req, context).await
+        {
+            return res.map(RpcOutput::Value);
+        }
     }
     dispatch_builtin_public_request(req, context).await
 }
