@@ -323,6 +323,10 @@ pub fn is_precompile(address: &Address, fork: Fork, vm_type: VMType) -> bool {
 pub struct PrecompileMoves {
     /// Overridden addresses, which no longer dispatch as precompiles.
     suppressed: BTreeSet<Address>,
+    /// Subset of overridden addresses whose `code` or `movePrecompileToAddress` was overridden
+    /// (used for stateful prefix precompiles such as BSC BEP-702 CAS20, where storage/balance
+    /// overrides still execute the native precompile unless `code` itself is overridden).
+    code_overridden: BTreeSet<Address>,
     /// Destination -> the original precompile address whose implementation runs there.
     relocated: BTreeMap<Address, Address>,
 }
@@ -338,14 +342,23 @@ impl PrecompileMoves {
         moves: impl IntoIterator<Item = (Address, Address)>,
         overridden: impl IntoIterator<Item = Address>,
     ) -> Self {
+        let suppressed: BTreeSet<Address> = overridden.into_iter().collect();
         let mut result = Self {
-            suppressed: overridden.into_iter().collect(),
+            code_overridden: suppressed.clone(),
+            suppressed,
             relocated: BTreeMap::new(),
         };
         for (source, destination) in moves {
             result.relocated.insert(destination, source);
         }
         result
+    }
+
+    /// Refines the subset of overridden addresses that explicitly override `code` or relocate a
+    /// precompile.
+    pub fn with_code_overridden(mut self, addrs: impl IntoIterator<Item = Address>) -> Self {
+        self.code_overridden = addrs.into_iter().collect();
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -357,6 +370,11 @@ impl PrecompileMoves {
         self.suppressed.contains(address)
     }
 
+    /// True if `address` had its `code` or `movePrecompileToAddress` overridden.
+    pub fn is_code_overridden(&self, address: &Address) -> bool {
+        self.code_overridden.contains(address)
+    }
+
     /// The address whose precompile implementation should run when `address` is
     /// called, or `None` if `address` is not a relocation destination.
     pub fn source_for(&self, address: &Address) -> Option<Address> {
@@ -364,11 +382,78 @@ impl PrecompileMoves {
     }
 }
 
+/// Storage write values observed by a stateful custom precompile for EIP-2200 / EIP-3529 metering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatefulSStoreResult {
+    pub original_value: U256,
+    pub present_value: U256,
+    pub new_value: U256,
+}
+
+/// Call-frame context passed to [`CustomPrecompiles::execute_stateful`].
+#[derive(Debug, Clone, Copy)]
+pub struct StatefulPrecompileInput<'a> {
+    pub bytecode_address: Address,
+    pub target_address: Address,
+    pub caller: Address,
+    pub is_static: bool,
+    pub is_direct_call: bool,
+    pub value: U256,
+    pub data: &'a [u8],
+    pub gas_limit: u64,
+}
+
+/// Result returned by [`CustomPrecompiles::execute_stateful`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatefulPrecompileOutcome {
+    Return {
+        output: Bytes,
+        gas_used: u64,
+        gas_refund: i64,
+    },
+    Revert {
+        output: Bytes,
+        gas_used: u64,
+    },
+    OutOfGas,
+    Fatal(String),
+}
+
+/// Journaled EVM state & block-context callbacks exposed to stateful custom precompiles.
+pub trait StatefulPrecompileHost {
+    /// Reads `(value, was_cold)` from `(address, key)`, warming `address` and `(address, key)`.
+    fn sload(&mut self, address: Address, key: U256) -> Result<(U256, bool), String>;
+
+    /// Writes `value` to `(address, key)`, warming `address` and `(address, key)`, journaling the
+    /// previous value, and returning `(StatefulSStoreResult, was_cold)`.
+    fn sstore(
+        &mut self,
+        address: Address,
+        key: U256,
+        value: U256,
+    ) -> Result<(StatefulSStoreResult, bool), String>;
+
+    /// Loads `address`, warming it, and returns `(code_hash, was_cold)`.
+    fn code_hash(&mut self, address: Address) -> Result<(H256, bool), String>;
+
+    /// Replaces the runtime bytecode at `address`, warming and journaling the account.
+    fn set_code(&mut self, address: Address, code: Bytes) -> Result<(), String>;
+
+    /// Appends an event log to the transaction substate and active call tracer.
+    fn log(&mut self, log: ethrex_common::types::Log);
+
+    /// Current block header timestamp in seconds.
+    fn block_timestamp(&self) -> u64;
+
+    /// Active chain ID.
+    fn chain_id(&self) -> u64;
+}
+
 /// Optional downstream chain precompile provider (e.g. BNB Smart Chain custom bridge/BLS/CAS20
 /// precompiles and fork-specific precompile gas overrides).
 pub trait CustomPrecompiles: Send + Sync {
     /// Whether `address` should be treated as an active precompile on this block's fork.
-    /// - `Some(true)`: active precompile (warmed at tx start on Berlin+, dispatches via `execute`)
+    /// - `Some(true)`: active precompile (dispatches via `execute` or `execute_stateful`)
     /// - `Some(false)`: explicitly disabled/suspended even if Ethereum considers it a precompile
     /// - `None`: defer to standard Ethereum `is_precompile`
     fn is_precompile(&self, address: &Address) -> Option<bool>;
@@ -378,14 +463,35 @@ pub trait CustomPrecompiles: Send + Sync {
         &[]
     }
 
-    /// Execute a custom or fork-overridden precompile. Returning `None` delegates to standard
-    /// Ethereum `execute_precompile`.
+    /// Whether `address` is a stateful custom precompile that must be dispatched through
+    /// [`Self::execute_stateful`] with journaled [`StatefulPrecompileHost`] access.
+    fn is_stateful(&self, _address: &Address) -> bool {
+        false
+    }
+
+    /// Whether state-override precompile suppression for `address` applies only when `code` (or
+    /// `movePrecompileToAddress`) is overridden rather than on pure balance/storage overrides.
+    fn is_suppressed_only_on_code_override(&self, _address: &Address) -> bool {
+        false
+    }
+
+    /// Execute a stateless custom or fork-overridden precompile. Returning `None` delegates to
+    /// standard Ethereum `execute_precompile`.
     fn execute(
         &self,
         address: Address,
         calldata: &[u8],
         gas_remaining: &mut u64,
     ) -> Option<Result<Bytes, VMError>>;
+
+    /// Execute a stateful custom precompile against a checkpointed [`StatefulPrecompileHost`].
+    fn execute_stateful(
+        &self,
+        _input: StatefulPrecompileInput<'_>,
+        _host: &mut dyn StatefulPrecompileHost,
+    ) -> Option<StatefulPrecompileOutcome> {
+        None
+    }
 }
 
 /// [`is_precompile`], honoring any simulation-only precompile relocations and optional
@@ -412,7 +518,13 @@ pub fn is_precompile_with_moves_and_custom(
     if let Some(source) = moves.source_for(address) {
         return check_base(&source);
     }
-    if moves.is_suppressed(address) {
+    let code_only =
+        custom.is_some_and(|c| c.is_suppressed_only_on_code_override(address));
+    if if code_only {
+        moves.is_code_overridden(address)
+    } else {
+        moves.is_suppressed(address)
+    } {
         return false;
     }
     check_base(address)

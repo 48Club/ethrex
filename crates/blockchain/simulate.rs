@@ -1565,7 +1565,15 @@ impl Simulation<'_> {
         }
 
         // EIP-7685 request system calls (withdrawal/consolidation queues).
-        if self.is_l1 && self.chain_config.is_prague_activated(header.timestamp) {
+        let skip_requests = self
+            .blockchain
+            .options
+            .chain_extension
+            .as_ref()
+            .is_some_and(|ext| ext.skip_standard_requests_hash_validation());
+        if skip_requests {
+            header.requests_hash = None;
+        } else if self.is_l1 && self.chain_config.is_prague_activated(header.timestamp) {
             let requests = evm.extract_requests(&receipts, &header).map_err(internal)?;
             let encoded: Vec<_> = requests.iter().map(|request| request.encode()).collect();
             header.requests_hash = Some(compute_requests_hash(&encoded));

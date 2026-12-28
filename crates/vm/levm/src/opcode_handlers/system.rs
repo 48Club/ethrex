@@ -438,6 +438,7 @@ impl OpcodeHandler for OpCallHandler {
             is_precompile,
             needs_state_gas,
             None,
+            false,
         )
     }
 }
@@ -621,6 +622,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             is_precompile,
             false,
             Some(address),
+            false,
         )
     }
 }
@@ -779,6 +781,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             is_precompile,
             false,
             None,
+            true,
         )
     }
 }
@@ -935,6 +938,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             is_precompile,
             false,
             None,
+            false,
         )
     }
 }
@@ -1548,6 +1552,7 @@ impl<'a> VM<'a> {
         callcode_target: Option<Address>,
     ) -> Result<OpcodeResult, VMError> {
         let is_precompile = !is_delegation_7702 && self.address_is_precompile(&code_address);
+        let is_delegate = !should_transfer_value && callcode_target.is_none() && to != code_address;
         self.generic_call_inner(
             gas_limit,
             value,
@@ -1563,6 +1568,7 @@ impl<'a> VM<'a> {
             is_precompile,
             new_account_charged,
             callcode_target,
+            is_delegate,
         )
     }
 
@@ -1587,6 +1593,7 @@ impl<'a> VM<'a> {
         is_precompile: bool,
         new_account_charged: bool,
         callcode_target: Option<Address>,
+        is_delegate: bool,
     ) -> Result<OpcodeResult, VMError> {
         self.current_call_frame.sub_return_data.clear();
 
@@ -1624,11 +1631,13 @@ impl<'a> VM<'a> {
                 to,
                 code_address,
                 should_transfer_value,
+                is_static,
                 calldata,
                 ret_offset,
                 ret_size,
                 new_account_charged,
                 callcode_target,
+                is_delegate,
             )?;
         } else if self.env.prohibit_coinbase_execution
             && ((is_static && code_address == self.env.coinbase)
@@ -1749,11 +1758,13 @@ impl<'a> VM<'a> {
         to: Address,
         code_address: Address,
         should_transfer_value: bool,
+        is_static: bool,
         calldata: CallData,
         ret_offset: usize,
         ret_size: usize,
         new_account_charged: bool,
         callcode_target: Option<Address>,
+        is_delegate: bool,
     ) -> Result<(), VMError> {
         // Record precompile address touch for BAL per EIP-7928
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
@@ -1870,13 +1881,40 @@ impl<'a> VM<'a> {
         };
 
         let settle_res: Result<(), VMError> = (|| {
+            let is_direct_call = !is_delegate && callcode_target.is_none() && to == code_address;
+            let stateful_res = if guard
+                .vm
+                .db
+                .custom_precompiles
+                .as_ref()
+                .is_some_and(|c| c.is_stateful(&guard.vm.effective_precompile_address(code_address)))
+            {
+                let input_owned = calldata.with_slice(|s| s.to_vec())?;
+                guard.vm.try_execute_stateful_custom_precompile(
+                    code_address,
+                    to,
+                    msg_sender,
+                    is_static,
+                    is_direct_call,
+                    value,
+                    &input_owned,
+                    gas_limit,
+                    gas_limit,
+                    &mut gas_remaining,
+                )?
+            } else {
+                None
+            };
             // The precompile reads the arguments in place in the caller's memory.
-            let mut ctx_result = guard.vm.execute_precompile_exclusive(
-                code_address,
-                calldata,
-                gas_limit,
-                &mut gas_remaining,
-            )?;
+            let mut ctx_result = match stateful_res {
+                Some(ctx) => ctx,
+                None => guard.vm.execute_precompile_exclusive(
+                    code_address,
+                    calldata,
+                    gas_limit,
+                    &mut gas_remaining,
+                )?,
+            };
             // Repair backing memory (and drop any unused tail appended past `current_base +
             // len` via a retained clone's `next_memory()`) in case a custom `Crypto` or
             // `StatelessValidator` callback mutated the shared buffer.
@@ -1887,7 +1925,10 @@ impl<'a> VM<'a> {
             // commit phase after `tracer.exit_context` cannot fail on capacity or bounds and
             // an aborted direct `generic_call` never leaves memory expanded.
             #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
-            let success_gas_remaining = if ctx_result.is_success() {
+            let return_unused_gas = ctx_result.is_success()
+                || matches!(&ctx_result.result, TxResult::Revert(err) if err.is_revert_opcode());
+            #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
+            let success_gas_remaining = if return_unused_gas {
                 let refund = gas_limit
                     .checked_sub(ctx_result.gas_used)
                     .ok_or(InternalError::Underflow)?;

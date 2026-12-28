@@ -516,6 +516,9 @@ pub fn precompile_moves(overrides: &BTreeMap<Address, StateOverride>) -> Precomp
             .filter_map(|(source, ov)| ov.move_precompile_to.map(|dest| (*source, dest))),
         overrides.keys().copied(),
     )
+    .with_code_overridden(overrides.iter().filter_map(|(addr, ov)| {
+        (ov.code.is_some() || ov.move_precompile_to.is_some()).then_some(*addr)
+    }))
 }
 
 /// Helper to compute the synthetic code hash for an override `code` blob.

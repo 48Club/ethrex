@@ -51,8 +51,9 @@ pub use ethrex_levm::errors::TxValidationError;
 pub use ethrex_levm::errors::{ExecutionReport, TxResult};
 pub use ethrex_levm::errors::{InternalError, PrecompileError, VMError};
 pub use ethrex_levm::precompiles::{
-    CustomPrecompiles, EXECUTE, PRECOMPILES, PrecompileCache, PrecompileMoves, is_precompile,
-    precompiles_for_fork,
+    CustomPrecompiles, EXECUTE, PRECOMPILES, PrecompileCache, PrecompileMoves,
+    StatefulPrecompileHost, StatefulPrecompileInput, StatefulPrecompileOutcome,
+    StatefulSStoreResult, is_precompile, precompiles_for_fork,
 };
 /// EIP-8037 intrinsic gas split `(regular, state)` for a transaction.
 /// Re-exported for mempool / payload-builder use.

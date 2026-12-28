@@ -4316,12 +4316,45 @@ impl<'a> VM<'a> {
             let state_gas_used_before_precompile = self.state_gas_used;
             let precompile_gas_limit = self.current_call_frame.gas_limit;
             let mut gas_remaining = self.current_call_frame.gas_remaining as u64;
-            let result = self.execute_precompile(
-                self.current_call_frame.code_address,
-                &self.current_call_frame.calldata,
-                precompile_gas_limit,
-                &mut gas_remaining,
-            );
+            let code_address = self.current_call_frame.code_address;
+            let target_address = self.current_call_frame.to;
+            let caller = self.current_call_frame.msg_sender;
+            let is_static = self.current_call_frame.is_static;
+            let value = self.current_call_frame.msg_value;
+            let is_direct_call = target_address == code_address;
+
+            let stateful_res = if self
+                .db
+                .custom_precompiles
+                .as_ref()
+                .is_some_and(|c| c.is_stateful(&self.effective_precompile_address(code_address)))
+            {
+                let input_owned = self.current_call_frame.calldata.with_slice(|s| s.to_vec())?;
+                self.try_execute_stateful_custom_precompile(
+                    code_address,
+                    target_address,
+                    caller,
+                    is_static,
+                    is_direct_call,
+                    value,
+                    &input_owned,
+                    gas_remaining,
+                    precompile_gas_limit,
+                    &mut gas_remaining,
+                )?
+            } else {
+                None
+            };
+
+            let result = match stateful_res {
+                Some(ctx) => Ok(ctx),
+                None => self.execute_precompile(
+                    code_address,
+                    &self.current_call_frame.calldata,
+                    precompile_gas_limit,
+                    &mut gas_remaining,
+                ),
+            };
 
             debug_assert_eq!(
                 self.state_gas_used, state_gas_used_before_precompile,
@@ -4343,7 +4376,9 @@ impl<'a> VM<'a> {
                 && let Ok(ctx) = &result
                 && !ctx.is_success()
             {
-                gas_remaining = 0;
+                if !matches!(&ctx.result, TxResult::Revert(err) if err.is_revert_opcode()) {
+                    gas_remaining = 0;
+                }
                 self.refund_new_account_state_gas(top_frame_new_account_charged)?;
             }
 
@@ -5793,6 +5828,252 @@ impl<'a> VM<'a> {
     /// precompiles execute directly from caller memory with zero scratch allocation. When an
     /// external clone does exist, delegates to [`Self::execute_precompile`] to capture caller
     /// memory before any callback runs.
+    /// Executes a stateful custom precompile (such as BSC BEP-702 CAS20) inside a nested
+    /// `state_journal` + `substate` + `tracer` checkpoint so `Return` commits writes/logs/refunds
+    /// and `Revert`/`OutOfGas`/`Fatal` roll back all state, warmth, and log mutations atomically.
+    #[expect(clippy::too_many_arguments, reason = "full frame context for stateful precompile")]
+    pub(crate) fn try_execute_stateful_custom_precompile(
+        &mut self,
+        code_address: Address,
+        target_address: Address,
+        caller: Address,
+        is_static: bool,
+        is_direct_call: bool,
+        value: U256,
+        calldata: &[u8],
+        frame_gas_budget: u64,
+        tx_gas_limit_for_ctx: u64,
+        gas_remaining_out: &mut u64,
+    ) -> Result<Option<ContextResult>, VMError> {
+        struct LevmStatefulHost<'a, 'b>(&'a mut VM<'b>);
+
+        impl precompiles::StatefulPrecompileHost for LevmStatefulHost<'_, '_> {
+            fn sload(&mut self, address: Address, slot_key: U256) -> Result<(U256, bool), String> {
+                let vm = &mut *self.0;
+                vm.substate.add_accessed_address(address);
+                if !vm.db.current_accounts_state.contains_key(&address) {
+                    let _ = vm.db.get_account(address).map_err(|e| e.to_string())?;
+                }
+                let key = u256_to_h256(slot_key);
+                if let Some(kept) = vm.substate.kept_accesses.as_deref_mut() {
+                    kept.slots.insert((address, key));
+                }
+                let tx_epoch = vm.tx_epoch;
+                if let Some(account) = vm.db.current_accounts_state.get_mut(&address)
+                    && let Some(entry) = account.storage.entries.get_mut(&key)
+                {
+                    let was_warm_entry = entry.is_warm(tx_epoch);
+                    let pre_warmed = !was_warm_entry
+                        && vm.substate.has_access_list_slots
+                        && vm.substate.is_slot_accessed(&address, &key);
+                    let was_cold = !was_warm_entry && !pre_warmed;
+                    entry.sync_epoch(tx_epoch);
+                    entry.flags |= crate::account::SLOT_FLAG_WARM;
+                    if was_cold && !vm.substate.checkpoints.is_empty() {
+                        vm.substate
+                            .journal
+                            .push(SubstateJournalEntry::AccessedSlot(address, key));
+                    }
+                    let val = entry.current;
+                    if (entry.flags & crate::account::SLOT_FLAG_READ_RECORDED) == 0
+                        && !vm.db.reads_paused
+                        && let Some(reads) = vm.db.tx_reads.as_mut()
+                    {
+                        reads.slots.entry((address, key)).or_insert(val);
+                        entry.flags |= crate::account::SLOT_FLAG_READ_RECORDED;
+                    }
+                    vm.record_storage_slot_to_bal(address, slot_key);
+                    return Ok((val, was_cold));
+                }
+                let pre_warmed = vm.substate.has_access_list_slots
+                    && vm.substate.is_slot_accessed(&address, &key);
+                let was_cold = !pre_warmed;
+                let val = vm
+                    .db
+                    .fetch_and_insert_warm_slot(address, key, tx_epoch, None, None)
+                    .map_err(|e| e.to_string())?;
+                if was_cold && !vm.substate.checkpoints.is_empty() {
+                    vm.substate
+                        .journal
+                        .push(SubstateJournalEntry::AccessedSlot(address, key));
+                }
+                vm.record_storage_slot_to_bal(address, slot_key);
+                Ok((val, was_cold))
+            }
+
+            fn sstore(
+                &mut self,
+                address: Address,
+                slot_key: U256,
+                new_value: U256,
+            ) -> Result<(precompiles::StatefulSStoreResult, bool), String> {
+                let vm = &mut *self.0;
+                vm.substate.add_accessed_address(address);
+                if !vm.db.current_accounts_state.contains_key(&address) {
+                    let _ = vm.db.get_account(address).map_err(|e| e.to_string())?;
+                }
+                let key = u256_to_h256(slot_key);
+                if let Some(kept) = vm.substate.kept_accesses.as_deref_mut() {
+                    kept.slots.insert((address, key));
+                }
+                let (present_value, original_value, was_cold) = vm
+                    .access_storage_slot_for_sstore(address, key)
+                    .map_err(|e| e.to_string())?;
+                if new_value != present_value {
+                    vm.update_account_storage(address, key, slot_key, new_value, present_value)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    vm.record_storage_slot_to_bal(address, slot_key);
+                }
+                Ok((
+                    precompiles::StatefulSStoreResult {
+                        original_value,
+                        present_value,
+                        new_value,
+                    },
+                    was_cold,
+                ))
+            }
+
+            fn code_hash(&mut self, address: Address) -> Result<(H256, bool), String> {
+                let vm = &mut *self.0;
+                let was_cold = vm.substate.add_accessed_address(address);
+                let account = vm.db.get_account(address).map_err(|e| e.to_string())?;
+                let hash = if account.info.code_hash.is_zero() {
+                    *ethrex_common::constants::EMPTY_KECCAK_HASH
+                } else {
+                    account.info.code_hash
+                };
+                if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                    recorder.record_touched_address(address);
+                }
+                Ok((hash, was_cold))
+            }
+
+            fn set_code(&mut self, address: Address, raw_code: Bytes) -> Result<(), String> {
+                let vm = &mut *self.0;
+                vm.substate.add_accessed_address(address);
+                let code = ethrex_common::types::Code::from_bytecode(raw_code, vm.crypto);
+                vm.update_account_bytecode(address, code)
+                    .map_err(|e| e.to_string())
+            }
+
+            fn log(&mut self, log: Log) {
+                let vm = &mut *self.0;
+                let _ = vm.tracer.log(&log);
+                vm.substate.add_log(log);
+            }
+
+            fn block_timestamp(&self) -> u64 {
+                self.0.env.timestamp
+            }
+
+            fn chain_id(&self) -> u64 {
+                self.0.env.chain_id.low_u64()
+            }
+        }
+
+        let precompile_address = self.effective_precompile_address(code_address);
+        let Some(custom) = self.db.custom_precompiles.clone() else {
+            return Ok(None);
+        };
+        if !custom.is_stateful(&precompile_address) {
+            return Ok(None);
+        }
+
+        let bal_cp = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
+        let journal_cp = self.state_journal.checkpoint(bal_cp);
+        self.substate.push_backup();
+        let tracer_cp = self.tracer.checkpoint();
+
+        let input = precompiles::StatefulPrecompileInput {
+            bytecode_address: precompile_address,
+            target_address,
+            caller,
+            is_static,
+            is_direct_call,
+            value,
+            data: calldata,
+            gas_limit: frame_gas_budget,
+        };
+        let outcome = {
+            let mut host = LevmStatefulHost(self);
+            custom.execute_stateful(input, &mut host)
+        };
+
+        match outcome {
+            None => {
+                self.state_journal.commit_bal_checkpoint(journal_cp);
+                self.substate.commit_backup();
+                Ok(None)
+            }
+            Some(precompiles::StatefulPrecompileOutcome::Return {
+                output,
+                gas_used,
+                gas_refund,
+            }) => {
+                let new_refund = match self.substate.refunded_gas.checked_add_signed(gas_refund) {
+                    Some(v) => v,
+                    None if gas_refund < 0 => return Err(InternalError::Underflow.into()),
+                    None => return Err(InternalError::Overflow.into()),
+                };
+                self.substate.refunded_gas = new_refund;
+                self.state_journal.commit_bal_checkpoint(journal_cp);
+                self.substate.commit_backup();
+                *gas_remaining_out = frame_gas_budget
+                    .checked_sub(gas_used)
+                    .ok_or(InternalError::Underflow)?;
+                let total_used = tx_gas_limit_for_ctx
+                    .checked_sub(*gas_remaining_out)
+                    .ok_or(InternalError::Underflow)?;
+                Ok(Some(ContextResult {
+                    result: TxResult::Success,
+                    gas_used: total_used,
+                    gas_spent: total_used,
+                    output: ReturnData::from_bytes(output),
+                }))
+            }
+            Some(precompiles::StatefulPrecompileOutcome::Revert { output, gas_used }) => {
+                self.state_journal.rollback(journal_cp, self.db)?;
+                self.revert_substate_backup();
+                self.tracer.rollback(tracer_cp);
+                *gas_remaining_out = frame_gas_budget
+                    .checked_sub(gas_used)
+                    .ok_or(InternalError::Underflow)?;
+                let total_used = tx_gas_limit_for_ctx
+                    .checked_sub(*gas_remaining_out)
+                    .ok_or(InternalError::Underflow)?;
+                Ok(Some(ContextResult {
+                    result: TxResult::Revert(VMError::RevertOpcode),
+                    gas_used: total_used,
+                    gas_spent: total_used,
+                    output: ReturnData::from_bytes(output),
+                }))
+            }
+            Some(precompiles::StatefulPrecompileOutcome::OutOfGas) => {
+                self.state_journal.rollback(journal_cp, self.db)?;
+                self.revert_substate_backup();
+                self.tracer.rollback(tracer_cp);
+                *gas_remaining_out = 0;
+                Ok(Some(ContextResult {
+                    result: TxResult::Revert(
+                        ExceptionalHalt::Precompile( crate::errors::PrecompileError::NotEnoughGas )
+                            .into(),
+                    ),
+                    gas_used: tx_gas_limit_for_ctx,
+                    gas_spent: tx_gas_limit_for_ctx,
+                    output: ReturnData::default(),
+                }))
+            }
+            Some(precompiles::StatefulPrecompileOutcome::Fatal(msg)) => {
+                self.state_journal.rollback(journal_cp, self.db)?;
+                self.revert_substate_backup();
+                self.tracer.rollback(tracer_cp);
+                Err(InternalError::Custom(msg).into())
+            }
+        }
+    }
+
     pub(crate) fn execute_precompile_exclusive(
         &mut self,
         code_address: Address,
@@ -6871,8 +7152,15 @@ impl<'a> VM<'a> {
                 }
             }
         }
-        self.substate
-            .access_list_with(entries, |address| self.address_is_precompile(address))
+        self.substate.access_list_with(entries, |address| {
+            let eff = self.effective_precompile_address(*address);
+            if let Some(custom) = self.db.custom_precompiles.as_deref()
+                && let Some(active) = custom.is_precompile(&eff)
+            {
+                return active && custom.warm_addresses().contains(&eff);
+            }
+            self.address_is_precompile(address)
+        })
     }
 
     /// Keeps, for [`Self::make_access_list`], every account and storage slot the execution
