@@ -1360,6 +1360,19 @@ pub(crate) async fn sync_cycle_full_with_target(
                 ?fcu_head_hash,
                 "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
             );
+            if blockchain.options.chain_extension.is_some() {
+                let local_head = store.get_latest_block_number()?;
+                {
+                    let mut diag = diagnostics.write().await;
+                    if local_head > diag.executed_head {
+                        diag.executed_head = local_head;
+                    }
+                }
+                blockchain.set_synced();
+                let (head_version, canonical_head) = store.canonical_head_snapshot();
+                blockchain.notify_canonical_head_advanced(head_version, canonical_head);
+                store.notify_sync_status_changed();
+            }
             store.clear_fullsync_headers().await?;
             return Ok(());
         }
@@ -2012,6 +2025,22 @@ pub(crate) async fn sync_cycle_full_with_target(
                 reached_target = true;
             }
         }
+    }
+
+    if reached_target {
+        let local_head = store.get_latest_block_number()?;
+        {
+            let mut diag = diagnostics.write().await;
+            if local_head > diag.executed_head {
+                diag.executed_head = local_head;
+            }
+        }
+        if blockchain.options.chain_extension.is_some() {
+            blockchain.set_synced();
+            let (head_version, canonical_head) = store.canonical_head_snapshot();
+            blockchain.notify_canonical_head_advanced(head_version, canonical_head);
+        }
+        store.notify_sync_status_changed();
     }
 
     // If this cycle started behind, report the outcome so the operator can tell idle-waiting

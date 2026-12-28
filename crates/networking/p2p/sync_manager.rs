@@ -681,6 +681,25 @@ impl SyncManager {
         self.store.notify_sync_status_changed();
     }
 
+    /// Records an externally executed and canonicalized head (e.g. from a beacon-less P2P block
+    /// importer after `apply_fork_choice`), clearing any superseded sync target, advancing
+    /// `executed_head` for `eth_syncing` while post-state is buffered in the in-memory trie cache,
+    /// latching `blockchain.set_synced()`, and notifying canonical-head / sync-status subscribers.
+    pub async fn note_external_canonical_head(&self, number: u64) {
+        self.clear_superseded_sync_target();
+        {
+            let mut diag = self.diagnostics.write().await;
+            if number > diag.executed_head {
+                diag.executed_head = number;
+            }
+        }
+        self.blockchain.set_synced();
+        let (head_version, canonical_head) = self.store.canonical_head_snapshot();
+        self.blockchain
+            .notify_canonical_head_advanced(head_version, canonical_head);
+        self.store.notify_sync_status_changed();
+    }
+
     /// Unconditionally clears any outstanding sync target.
     #[allow(clippy::arithmetic_side_effects)]
     pub fn clear_sync_target(&self) {
@@ -1178,7 +1197,10 @@ fn spawn_sync_loop(
                     || store
                         .is_snap_recovery_in_progress()
                         .unwrap_or_else(|_| store.is_snap_sync_active());
-                if !heal_wait_done && !committed_recovery_active && was_recently_at_tip(&store).await
+                if !heal_wait_done
+                    && !committed_recovery_active
+                    && blockchain.options.chain_extension.is_none()
+                    && was_recently_at_tip(&store).await
                 {
                     heal_wait_done = true;
                     if wait_for_newpayload_heal(&store, &fcu_head, &cancel_token).await {
