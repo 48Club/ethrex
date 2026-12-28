@@ -38,7 +38,7 @@ use tokio::{
     sync::mpsc::{Sender, error::TrySendError},
     task::yield_now,
 };
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// This struct stores the metadata we need when we request a node
 #[derive(Debug, Clone)]
@@ -235,6 +235,16 @@ pub async fn heal_storage_trie_with_barrier(
                 .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
                 .await
                 .unwrap_or(0);
+            info!(
+                snap_peer_count,
+                inflight_requests = state.requests.len(),
+                download_queue_len = state.download_queue.len(),
+                healing_queue_len = state.healing_queue.len(),
+                leaves_healed = state.leafs_healed,
+                global_leaves_healed = *global_leafs_healed,
+                roots_healed = state.roots_healed,
+                "Snap storage healing progress",
+            );
             debug!(
                 snap_peer_count,
                 inflight_requests = state.requests.len(),

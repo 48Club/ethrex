@@ -20,7 +20,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, Node, TrieDB, TrieError};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
 use crate::{
     metrics::{CurrentStepValue, METRICS},
@@ -186,6 +186,7 @@ async fn heal_state_trie(
     let mut nodes_to_heal = Vec::new();
 
     let mut logged_no_free_peers_count = 0;
+    let mut progress_ticks: u64 = 0;
 
     loop {
         // Unconditional yield: ensures we cooperate with the tokio runtime even
@@ -209,6 +210,20 @@ async fn heal_state_trie(
             METRICS
                 .healing_empty_try_recv
                 .store(empty_try_recv, Ordering::Relaxed);
+            progress_ticks = progress_ticks.saturating_add(1);
+            if progress_ticks.is_multiple_of(5) {
+                info!(
+                    status = if is_stale { "stopping" } else { "in progress" },
+                    snap_peers = num_peers,
+                    inflight_tasks,
+                    longest_path_seen,
+                    leafs_healed,
+                    global_leafs_healed = *global_leafs_healed,
+                    paths_to_go = paths.len(),
+                    pending_nodes = healing_queue.len(),
+                    "Snap state healing progress",
+                );
+            }
             debug!(
                 status = if is_stale { "stopping" } else { "in progress" },
                 snap_peers = num_peers,
@@ -268,7 +283,7 @@ async fn heal_state_trie(
                                     .accounts_with_storage_root
                                     .get_mut(&account_hash);
                                 if let Some((old_root, _)) = old_value {
-                                    *old_root = None;
+                                    *old_root = Some(account.storage_root);
                                 }
                             }
                         }

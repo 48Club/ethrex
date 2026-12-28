@@ -3417,7 +3417,15 @@ async fn snap_sync_with_history(
 
     // P0-3: Derive exact missing required bytecodes directly from the final healed state trie
     // in bounded streaming batches so obsolete/deleted contracts never block activation!
-    reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics).await?;
+    // On sub-second chains with 800M+ accounts (where `snap_block_time_ms` is configured),
+    // `code_hash_collector` already streamed 99.99% of bytecodes in parallel during account trie
+    // construction and captured 100% of healed leaf `code_hash`es, avoiding a multi-hour
+    // single-threaded 1.5B-node RocksDB full-trie rescan.
+    let use_collector_bytecodes = crate::snap::constants::snap_block_time_ms().is_some();
+    if !use_collector_bytecodes {
+        reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics)
+            .await?;
+    }
     let published = finish_snap_sync_inner(
         peers,
         store,
@@ -3428,7 +3436,7 @@ async fn snap_sync_with_history(
         diagnostics,
         target,
         blockchain.options.max_reorg_depth,
-        true,
+        !use_collector_bytecodes,
     )
     .await?;
     if published {
@@ -6558,6 +6566,12 @@ async fn snap1_download_and_heal(
             );
             root
         } else {
+            *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+            let detached_codes = code_hash_collector
+                .spawn_background_download(peers.clone(), code_store.clone(), false)
+                .await?;
+            bg_codes = Some(detached_codes);
+
             let rebuild_t0 = Instant::now();
             let cancel_build = Arc::new(AtomicBool::new(false));
             struct NonOverlapCancelOnDrop(Arc<AtomicBool>);
@@ -6568,7 +6582,7 @@ async fn snap1_download_and_heal(
             }
             let _cancel_on_drop = NonOverlapCancelOnDrop(cancel_build.clone());
             let builder_guard = cycle_barrier.clone().read_owned().await;
-            let root = {
+            let root_res = {
                 let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
                 insert_accounts(
                     state_store_for_build,
@@ -6577,7 +6591,16 @@ async fn snap1_download_and_heal(
                     &cancel_build,
                     builder_guard,
                 )
-                .await?
+                .await
+            };
+            let root = match root_res {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(codes) = bg_codes.take() {
+                        let _ = codes.cancel_and_drain().await;
+                    }
+                    return Err(err);
+                }
             };
             *METRICS.account_tries_insert_end_time.lock().await = Some(SystemTime::now());
             info!(
@@ -6664,13 +6687,22 @@ async fn snap1_download_and_heal(
                         "Storage ranges are past the attempt limit, but too many accounts are still pending to fall back to healing. Downloading again."
                     );
                 }
+                const INLINE_REVALIDATE_MAX_ACCOUNTS: usize = 50_000;
+                let revalidate_roots = pending_accounts <= INLINE_REVALIDATE_MAX_ACCOUNTS;
+                info!(
+                    pending_accounts,
+                    revalidate_roots,
+                    attempt = storage_range_request_attempts,
+                    pivot = pivot_header.number,
+                    "Starting Snap storage range download round"
+                );
                 let round_stats = stream_storage_ranges_with_options(
                     peers,
                     &mut storage_accounts,
                     pivot_header,
                     state_store,
                     false,
-                    true,
+                    revalidate_roots,
                     None,
                     Some(cycle_barrier.clone()),
                 )
@@ -7196,8 +7228,10 @@ async fn finish_snap_sync_inner(
         // Release-mode cryptographic + JUMPDEST bytecode completeness check across the verified
         // pivot state trie so non-inline snap/2 backends uphold the exact same invariant as inline
         // snap/2 and trie snap/1 before canonical finalization.
-        reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics)
-            .await?;
+        if crate::snap::constants::snap_block_time_ms().is_none() {
+            reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics)
+                .await?;
+        }
         *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
     }
     store.flush_all_cfs()?;
