@@ -1418,7 +1418,7 @@ where
         .write()
         .map_err(|err| PeerConnectionError::InternalError(err.to_string()))? = bsc_ver;
 
-    init_capabilities(state, &mut stream).await?;
+    let (peer_status_68, early_bsc_msgs) = init_capabilities(state, &mut stream).await?;
 
     let mut connection = PeerConnection {
         handle: ctx.actor_ref(),
@@ -1466,13 +1466,20 @@ where
     trace!(peer=%state.node, "Peer connection initialized.");
 
     if let Some(hooks) = &state.chain_hooks {
+        let peer_id = state.node.node_id();
         hooks.on_peer_connected(
-            state.node.node_id(),
+            peer_id,
             state.node.clone(),
             connection.clone(),
             state.negotiated_bsc_capability.clone(),
             state.negotiated_eth_capability.clone(),
         );
+        if let Some((best_hash, td)) = peer_status_68 {
+            hooks.on_peer_status(peer_id, best_hash, td);
+        }
+        for bsc_msg in early_bsc_msgs {
+            hooks.on_bsc_message(peer_id, Some(connection.clone()), bsc_msg);
+        }
     }
 
     // Send transactions transaction hashes from mempool at connection start
@@ -1616,13 +1623,21 @@ fn should_send_block_range_update(state: &Established) -> Result<bool, PeerConne
         || latest_block - state.last_block_range_update_block >= 32)
 }
 
+type HandshakeCapabilityMeta = (
+    Option<(H256, ethrex_common::U256)>,
+    Vec<crate::rlpx::message::BscSubprotocolMessage>,
+);
+
 async fn init_capabilities<S>(
     state: &mut Established,
     stream: &mut S,
-) -> Result<(), PeerConnectionError>
+) -> Result<HandshakeCapabilityMeta, PeerConnectionError>
 where
     S: Unpin + Stream<Item = Result<Message, PeerConnectionError>>,
 {
+    let mut peer_status_68: Option<(H256, ethrex_common::U256)> = None;
+    let mut early_bsc_msgs: Vec<crate::rlpx::message::BscSubprotocolMessage> = Vec::new();
+
     // Sending eth Status if peer supports it
     if let Some(eth) = state.negotiated_eth_capability.clone() {
         let status = match eth.version {
@@ -1644,51 +1659,75 @@ where
             .await?;
         trace!(peer=%state.node, "Sending status");
         send(state, status).await?;
-        // The next immediate message in the ETH protocol is the
-        // status, reference here:
-        // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#status-0x00
-        let msg = match receive(stream).await {
-            Some(msg) => msg?,
-            None => return Err(PeerConnectionError::Disconnected),
-        };
-        #[cfg(feature = "l2")]
-        state.l2_state.set_peer_head(&state.storage, &msg);
-        match msg {
-            Message::Status68(msg_data) => {
-                trace!(peer=%state.node, "Received Status(68)");
-                backend::validate_status(msg_data, &state.storage, &eth)?
-            }
-            Message::Status69(msg_data) => {
-                trace!(peer=%state.node, "Received Status(69)");
-                backend::validate_status(msg_data, &state.storage, &eth)?
-            }
-            Message::Status70(msg_data) => {
-                trace!(peer=%state.node, "Received Status(70)");
-                backend::validate_status(msg_data, &state.storage, &eth)?
-            }
-            Message::Status71(msg_data) => {
-                trace!(peer=%state.node, "Received Status(71)");
-                backend::validate_status(msg_data, &state.storage, &eth)?
-            }
-            Message::Status72(msg_data) => {
-                trace!(peer=%state.node, "Received Status(72)");
-                backend::validate_status(msg_data, &state.storage, &eth)?
-            }
-            Message::Disconnect(disconnect) => {
-                return Err(PeerConnectionError::HandshakeError(format!(
-                    "Peer disconnected due to: {}",
-                    disconnect.reason()
-                )));
-            }
-            _ => {
-                return Err(PeerConnectionError::HandshakeError(
-                    "Expected a Status message".to_string(),
-                ));
+
+        // Read `Status` while tolerating interleaved `Ping`/`Pong` or `BscSubprotocol` frames
+        // sent concurrently by `go-bsc`'s `bsc/2` capability goroutine right after `Hello`.
+        loop {
+            let msg = match receive(stream).await {
+                Some(msg) => msg?,
+                None => return Err(PeerConnectionError::Disconnected),
+            };
+            #[cfg(feature = "l2")]
+            state.l2_state.set_peer_head(&state.storage, &msg);
+            match msg {
+                Message::Ping(_) => {
+                    send(state, Message::Pong(p2p::PongMessage {})).await?;
+                    continue;
+                }
+                Message::Pong(_) => continue,
+                Message::BscSubprotocol(bsc_msg) => {
+                    early_bsc_msgs.push(bsc_msg);
+                    continue;
+                }
+                Message::Status68(msg_data) => {
+                    trace!(peer=%state.node, "Received Status(68)");
+                    let best = msg_data.block_hash;
+                    let td = msg_data.total_difficulty;
+                    backend::validate_status(msg_data, &state.storage, &eth)?;
+                    peer_status_68 = Some((best, td));
+                    break;
+                }
+                Message::Status69(msg_data) => {
+                    trace!(peer=%state.node, "Received Status(69)");
+                    backend::validate_status(msg_data, &state.storage, &eth)?;
+                    break;
+                }
+                Message::Status70(msg_data) => {
+                    trace!(peer=%state.node, "Received Status(70)");
+                    backend::validate_status(msg_data, &state.storage, &eth)?;
+                    break;
+                }
+                Message::Status71(msg_data) => {
+                    trace!(peer=%state.node, "Received Status(71)");
+                    backend::validate_status(msg_data, &state.storage, &eth)?;
+                    break;
+                }
+                Message::Status72(msg_data) => {
+                    trace!(peer=%state.node, "Received Status(72)");
+                    backend::validate_status(msg_data, &state.storage, &eth)?;
+                    break;
+                }
+                Message::Disconnect(disconnect) => {
+                    return Err(PeerConnectionError::HandshakeError(format!(
+                        "Peer disconnected due to: {}",
+                        disconnect.reason()
+                    )));
+                }
+                _ => {
+                    return Err(PeerConnectionError::HandshakeError(
+                        "Expected a Status message".to_string(),
+                    ));
+                }
             }
         }
+
         // BSC two-step eth/68 handshake: exchange `UpgradeStatus` (0x0b) immediately after Status.
+        // Note: only exchange `UpgradeStatus` when the peer also negotiated `bsc/*` (or handle a short
+        // timeout for vanilla `eth/68`-only crawlers/tools on the BSC network) while buffering any
+        // concurrent `BscCapPacket` / `Ping` frames.
         if let Some(hooks) = state.chain_hooks.clone()
             && hooks.requires_eth_upgrade_status()
+            && state.negotiated_bsc_capability.is_some()
         {
             let peer_id = state.node.node_id();
             let disable_peer_tx_broadcast = hooks.local_disable_peer_tx_broadcast(peer_id);
@@ -1699,24 +1738,34 @@ where
                 }),
             )
             .await?;
-            match receive(stream).await {
-                Some(Ok(Message::UpgradeStatus(peer_upgrade))) => {
-                    hooks.on_peer_upgrade_status(peer_id, peer_upgrade.disable_peer_tx_broadcast);
-                }
-                Some(Ok(Message::Disconnect(disconnect))) => {
-                    return Err(PeerConnectionError::DisconnectReceived(disconnect.reason()));
-                }
-                Some(Ok(_)) | Some(Err(_)) | None => {
-                    send_disconnect_message(state, Some(DisconnectReason::DisconnectRequested))
-                        .await;
-                    return Err(PeerConnectionError::DisconnectSent(
-                        DisconnectReason::DisconnectRequested,
-                    ));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match tokio::time::timeout_at(deadline, receive(stream)).await {
+                    Ok(Some(Ok(Message::UpgradeStatus(peer_upgrade)))) => {
+                        hooks.on_peer_upgrade_status(peer_id, peer_upgrade.disable_peer_tx_broadcast);
+                        break;
+                    }
+                    Ok(Some(Ok(Message::Ping(_)))) => {
+                        send(state, Message::Pong(p2p::PongMessage {})).await?;
+                    }
+                    Ok(Some(Ok(Message::Pong(_)))) => {}
+                    Ok(Some(Ok(Message::BscSubprotocol(bsc_msg)))) => {
+                        early_bsc_msgs.push(bsc_msg);
+                    }
+                    Ok(Some(Ok(Message::Disconnect(disconnect)))) => {
+                        return Err(PeerConnectionError::DisconnectReceived(disconnect.reason()));
+                    }
+                    Ok(Some(Ok(_))) | Err(_) => {
+                        // Peer proceeded directly without `UpgradeStatus`; keep connection alive.
+                        break;
+                    }
+                    Ok(Some(Err(err))) => return Err(err),
+                    Ok(None) => return Err(PeerConnectionError::Disconnected),
                 }
             }
         }
     }
-    Ok(())
+    Ok((peer_status_68, early_bsc_msgs))
 }
 
 pub(crate) async fn send_disconnect_message(

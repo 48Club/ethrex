@@ -2005,6 +2005,7 @@ async fn bind_api_inner(
     };
 
     let bound_blockchain = Arc::clone(&service_context.blockchain);
+    let bound_syncmanager = service_context.syncer.clone();
     Ok(BoundRpc {
         http: (http_listener, http_router),
         authrpc: (authrpc_listener, authrpc_router),
@@ -2016,6 +2017,7 @@ async fn bind_api_inner(
         consensus_receiver: timer_receiver,
         cancel_token,
         blockchain: bound_blockchain,
+        syncmanager: bound_syncmanager,
     })
 }
 
@@ -2422,9 +2424,14 @@ pub struct BoundRpc {
     cancel_token: CancellationToken,
     /// Notified once Auth-RPC is bound and actively serving so startup warm-start can begin.
     blockchain: Arc<Blockchain>,
+    syncmanager: Option<Arc<SyncManager>>,
 }
 
 impl BoundRpc {
+    /// Returns the shared `Arc<SyncManager>` driving background chain synchronization.
+    pub fn syncmanager(&self) -> Option<Arc<SyncManager>> {
+        self.syncmanager.clone()
+    }
     /// Returns the actual bound local socket address of the HTTP RPC listener (useful when bound
     /// to an ephemeral `:0` port).
     pub fn http_local_addr(&self) -> std::io::Result<SocketAddr> {

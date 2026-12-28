@@ -82,6 +82,15 @@ pub trait P2PChainHooks: fmt::Debug + Send + Sync {
     ) {
     }
 
+    /// Called right after `on_peer_connected` with the peer's initial `eth/68` `(best_hash, total_difficulty)`.
+    fn on_peer_status(
+        &self,
+        _peer_id: H256,
+        _best_hash: H256,
+        _total_difficulty: ethrex_common::U256,
+    ) {
+    }
+
     /// Called when an established peer disconnects.
     fn on_peer_disconnected(&self, _peer_id: H256) {}
 
