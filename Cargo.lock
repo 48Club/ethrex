@@ -6747,6 +6747,7 @@ dependencies = [
  "libz-sys",
  "lz4-sys",
  "pkg-config",
+ "zstd-sys",
 ]
 
 [[package]]
@@ -15525,4 +15526,14 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
