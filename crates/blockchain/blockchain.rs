@@ -4412,6 +4412,89 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
     /// Configure an [`Evm`] instance created by [`Blockchain::new_evm`] (used by RPC simulations,
     /// `eth_call`, `eth_estimateGas`, and traces).
     fn configure_evm(&self, _evm: &mut Evm, _store: &Store) {}
+
+    /// Validate and apply chain-specific `BlockOverrides` rules to `effective_header`
+    /// (e.g. BSC `prevRandao < 1000` millisecond remainder and `Time * 1000 + remainder` bounds).
+    fn apply_block_overrides(
+        &self,
+        _header: &mut BlockHeader,
+        _has_time_override: bool,
+        _explicit_prev_randao: Option<H256>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether `address` is an active custom precompile (`Some(true)`), explicitly disabled
+    /// (`Some(false)`), or deferred to standard Ethereum rules (`None`) at `header`.
+    fn is_custom_precompile(&self, _address: &Address, _header: &BlockHeader) -> Option<bool> {
+        None
+    }
+
+    /// Optional chain-specific next-block EIP-1559 base fee calculation (`eth_feeHistory` &
+    /// `eth_simulateV1`). Returning `None` uses standard Ethereum `calculate_base_fee_per_gas`.
+    fn calc_next_base_fee(
+        &self,
+        _parent: &BlockHeader,
+        _chain_config: &ethrex_common::types::ChainConfig,
+        _gas_ceil: u64,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Optional chain-specific next-block EIP-4844 excess blob gas calculation (`eth_feeHistory`
+    /// & `eth_simulateV1`, e.g. BSC BEP-657 `% 5` and non-EIP-7918 rules).
+    fn calc_next_excess_blob_gas(
+        &self,
+        _parent: &BlockHeader,
+        _child_timestamp: u64,
+        _chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Optional default `difficulty` for simulated blocks in `eth_simulateV1` when not overridden
+    /// (e.g. BSC keeps non-zero PoSA difficulty instead of zeroing post-merge).
+    fn default_simulated_difficulty(&self, _parent: &BlockHeader) -> Option<U256> {
+        None
+    }
+
+    /// Optional chain-specific mempool admission validation (both P2P and local RPC, e.g. BSC Nano
+    /// blacklist check).
+    fn validate_mempool_transaction(
+        &self,
+        _tx: &Transaction,
+        _sender: Address,
+        _head_header: &BlockHeader,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Optional RPC-only transaction submission check for `eth_sendRawTransaction` (e.g.
+    /// `--rpc.txfeecap` and `--rpc.allow-unprotected-txs`).
+    fn validate_rpc_transaction(&self, _tx: &Transaction) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Optional extra RPC block/header JSON fields `(total_difficulty, milli_timestamp)` emitted
+    /// inline without intermediate DOM re-parsing.
+    fn rpc_header_extras(
+        &self,
+        _header: &BlockHeader,
+        _block_hash: BlockHash,
+        _store: &Store,
+    ) -> (Option<U256>, Option<u64>) {
+        (None, None)
+    }
+
+    /// Optional extra RPC header fields `(total_difficulty, milli_timestamp)` for a simulated
+    /// block in `eth_simulateV1`, given `parent_total_difficulty`.
+    fn simulated_header_extras(
+        &self,
+        _header: &BlockHeader,
+        _parent_total_difficulty: Option<U256>,
+    ) -> (Option<U256>, Option<u64>) {
+        (None, None)
+    }
 }
 
 /// Configuration options for the blockchain.
@@ -12307,6 +12390,10 @@ impl Blockchain {
             .storage
             .get_block_header(header_no)?
             .ok_or(MempoolError::NoBlockHeaderError)?;
+        if let Some(ext) = &self.options.chain_extension {
+            ext.validate_mempool_transaction(tx, sender, &header)
+                .map_err(MempoolError::Rejected)?;
+        }
         let config = self.storage.get_chain_config();
 
         // Every fork gate below must resolve the fork exactly like execution does,
@@ -12983,6 +13070,14 @@ impl Blockchain {
     /// having to build an [`Evm`] first.
     pub fn vm_type(&self) -> Result<VMType, EvmError> {
         vm_type_for(&self.options.r#type)
+    }
+
+    /// Chain-extension query for custom precompiles active at `header`.
+    pub fn is_custom_precompile(&self, address: &Address, header: &BlockHeader) -> Option<bool> {
+        self.options
+            .chain_extension
+            .as_ref()
+            .and_then(|ext| ext.is_custom_precompile(address, header))
     }
 
     /// [`Blockchain::new_evm`] for the RPC simulation paths that honor geth's State

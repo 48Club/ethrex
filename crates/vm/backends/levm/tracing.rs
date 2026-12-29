@@ -21,6 +21,7 @@ use ethrex_levm::{
 
 use crate::backends::levm::{
     adjust_disabled_base_fee, env_from_generic, generic_tx_to_transaction,
+    refresh_custom_precompiles_for_header,
 };
 use crate::{EvmError, backends::levm::LEVM};
 
@@ -130,6 +131,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<PrestateResult, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let sender = tx
             .sender(crypto)
             .map_err(|e| EvmError::Transaction(format!("Couldn't recover sender: {e}")))?;
@@ -182,6 +184,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<PrestateResult, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
         Self::run_prestate_trace(
             db,
@@ -267,6 +270,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<OpcodeTraceResult, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let env = Self::setup_env(
             tx,
             tx.sender(crypto).map_err(|error| {
@@ -302,6 +306,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<OpcodeTraceResult, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
         Self::run_opcode_trace(db, env, &converted, cfg, vm_type, crypto, cancel)
     }
@@ -376,6 +381,7 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<CallTrace, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let env = Self::setup_env(
             tx,
             tx.sender(crypto).map_err(|error| {
@@ -439,6 +445,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<CallTrace, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let (env, converted) = prepare_call_env(tx, block_header, db, vm_type)?;
         Self::run_call_trace(
             db,
@@ -559,7 +566,7 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
-            let env = Self::setup_env_with_config(
+            let mut env = Self::setup_env_with_config(
                 tx,
                 sender,
                 &block.header,
@@ -568,6 +575,13 @@ impl LEVM {
                 vm_type,
                 base_blob_fee,
             )?;
+            if let Some(custom) = db.custom_precompiles.as_deref() {
+                let tx_to = match tx.to() {
+                    ethrex_common::types::TxKind::Call(a) => Some(a),
+                    ethrex_common::types::TxKind::Create => None,
+                };
+                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
+            }
             let (trace, next_log_index) = Self::run_call_trace(
                 db,
                 env,
@@ -604,7 +618,7 @@ impl LEVM {
             .get_transactions_with_sender(crypto)
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
-            let env = Self::setup_env_with_config(
+            let mut env = Self::setup_env_with_config(
                 tx,
                 sender,
                 &block.header,
@@ -613,6 +627,13 @@ impl LEVM {
                 vm_type,
                 base_blob_fee,
             )?;
+            if let Some(custom) = db.custom_precompiles.as_deref() {
+                let tx_to = match tx.to() {
+                    ethrex_common::types::TxKind::Call(a) => Some(a),
+                    ethrex_common::types::TxKind::Create => None,
+                };
+                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
+            }
             let trace = Self::run_prestate_trace(
                 db,
                 env,
@@ -659,7 +680,7 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
-            let env = Self::setup_env_with_config(
+            let mut env = Self::setup_env_with_config(
                 tx,
                 sender,
                 &block.header,
@@ -668,6 +689,13 @@ impl LEVM {
                 vm_type,
                 base_blob_fee,
             )?;
+            if let Some(custom) = db.custom_precompiles.as_deref() {
+                let tx_to = match tx.to() {
+                    ethrex_common::types::TxKind::Call(a) => Some(a),
+                    ethrex_common::types::TxKind::Create => None,
+                };
+                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
+            }
             let trace = Self::run_opcode_trace(db, env, tx, cfg.clone(), vm_type, crypto, cancel)?;
             traces.push((tx.hash(crypto), trace));
         }

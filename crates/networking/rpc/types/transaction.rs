@@ -1,5 +1,5 @@
 use crate::{
-    types::flat::{FlatFields, HexU64Opt},
+    types::flat::{FlatFields, HexU64, HexU64Opt},
     utils::RpcErr,
 };
 use ethrex_common::{
@@ -25,6 +25,12 @@ pub struct RpcTransaction {
     #[serde(with = "serde_utils::u64::hex_str_opt")]
     block_number: Option<BlockNumber>,
     block_hash: Option<BlockHash>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_utils::u64::hex_str_opt"
+    )]
+    block_timestamp: Option<u64>,
     from: Address,
     pub hash: H256,
     #[serde(with = "serde_utils::u64::hex_str_opt")]
@@ -37,6 +43,7 @@ impl Serialize for RpcTransaction {
             tx: &self.tx,
             block_number: self.block_number,
             block_hash: self.block_hash,
+            block_timestamp: self.block_timestamp,
             from: self.from,
             hash: self.hash,
             transaction_index: self.transaction_index,
@@ -50,6 +57,7 @@ pub(crate) struct RpcTransactionRef<'a> {
     pub(crate) tx: &'a Transaction,
     pub(crate) block_number: Option<BlockNumber>,
     pub(crate) block_hash: Option<BlockHash>,
+    pub(crate) block_timestamp: Option<u64>,
     pub(crate) from: Address,
     pub(crate) hash: H256,
     pub(crate) transaction_index: Option<u64>,
@@ -61,6 +69,7 @@ impl Serialize for RpcTransactionRef<'_> {
             tx,
             block_number,
             block_hash,
+            block_timestamp,
             from,
             hash,
             transaction_index,
@@ -70,6 +79,9 @@ impl Serialize for RpcTransactionRef<'_> {
         tx.serialize(FlatFields(&mut map))?;
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
+        if let Some(ts) = block_timestamp {
+            map.serialize_entry("blockTimestamp", &HexU64(*ts))?;
+        }
         map.serialize_entry("from", from)?;
         map.serialize_entry("hash", hash)?;
         map.serialize_entry("transactionIndex", &HexU64Opt(*transaction_index))?;
@@ -91,10 +103,17 @@ impl RpcTransaction {
             tx,
             block_number,
             block_hash,
+            block_timestamp: None,
             from,
             hash,
             transaction_index,
         })
+    }
+
+    /// Attach the containing block's UNIX timestamp (`"blockTimestamp"`).
+    pub fn with_block_timestamp(mut self, block_timestamp: Option<u64>) -> Self {
+        self.block_timestamp = block_timestamp;
+        self
     }
 
     /// Like [`RpcTransaction::build`] but with the sender provided by the
@@ -132,6 +151,7 @@ impl RpcTransaction {
             tx,
             block_number,
             block_hash,
+            block_timestamp: None,
             from,
             hash,
             transaction_index: transaction_index.map(|n| n as u64),
@@ -222,6 +242,12 @@ mod tests {
         #[serde(with = "serde_utils::u64::hex_str_opt")]
         block_number: Option<BlockNumber>,
         block_hash: Option<BlockHash>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "serde_utils::u64::hex_str_opt"
+        )]
+        block_timestamp: Option<u64>,
         from: Address,
         hash: H256,
         #[serde(with = "serde_utils::u64::hex_str_opt")]
@@ -234,6 +260,7 @@ mod tests {
                 tx: &tx.tx,
                 block_number: tx.block_number,
                 block_hash: tx.block_hash,
+                block_timestamp: tx.block_timestamp,
                 from: tx.from,
                 hash: tx.hash,
                 transaction_index: tx.transaction_index,

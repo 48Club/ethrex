@@ -188,6 +188,7 @@ impl FeeHistoryRequest {
             end_block,
             &self.reward_percentiles,
             context.gas_ceil,
+            context.blockchain.options.chain_extension.as_deref(),
         )? {
             return finish(response);
         }
@@ -202,6 +203,7 @@ impl FeeHistoryRequest {
                 reward_percentiles: self.reward_percentiles.clone(),
                 gas_ceil: context.gas_ceil,
                 operator_fee: operator_fee.clone(),
+                chain_extension: context.blockchain.options.chain_extension.clone(),
             };
             let missing_body =
                 match run_scan(context, inline, move || Ok(fill.run()?.map(finish))).await? {
@@ -223,6 +225,7 @@ impl FeeHistoryRequest {
 /// The fee history of blocks `start_block..=end_block` if every block's entry is kept, with
 /// its sorted fees when `reward_percentiles` asks for rewards, and the history is short
 /// enough to answer in place; `None` otherwise, for the full computation to answer.
+#[allow(clippy::too_many_arguments)]
 fn in_place_fee_history(
     storage: &Store,
     cache: &RpcResultCache,
@@ -230,6 +233,7 @@ fn in_place_fee_history(
     end_block: BlockNumber,
     reward_percentiles: &[f64],
     gas_ceil: u64,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<Option<FeeHistoryResponse>, RpcErr> {
     let block_count = end_block - start_block + 1;
     let rewards = block_count.saturating_mul(reward_percentiles.len() as u64);
@@ -266,6 +270,7 @@ fn in_place_fee_history(
         &end_header,
         reward_percentiles,
         gas_ceil,
+        chain_extension,
     )
     .map(Some)
 }
@@ -280,6 +285,7 @@ struct FeeHistoryFill {
     reward_percentiles: Vec<f64>,
     gas_ceil: u64,
     operator_fee: Option<OperatorFeeLookup>,
+    chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
 }
 
 impl FeeHistoryFill {
@@ -298,6 +304,7 @@ impl FeeHistoryFill {
             reward_percentiles,
             gas_ceil,
             operator_fee,
+            chain_extension,
         } = self;
         let config = storage.get_chain_config();
         let need_rewards = !reward_percentiles.is_empty();
@@ -364,6 +371,7 @@ impl FeeHistoryFill {
             &end_header,
             &reward_percentiles,
             gas_ceil,
+            chain_extension.as_deref(),
         )
         .map(Ok)
     }
@@ -447,7 +455,7 @@ fn fee_history_entry(
         hash,
         FeeHistoryBlockEntry {
             base_fee_per_gas,
-            base_fee_per_blob_gas: blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?,
+            base_fee_per_blob_gas: blob_base_fee(&header, config).unwrap_or_default(),
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
             sorted_priority_fees,
@@ -465,11 +473,19 @@ fn fee_history_response(
     end_header: &BlockHeader,
     reward_percentiles: &[f64],
     gas_ceil: u64,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<FeeHistoryResponse, RpcErr> {
     let blob_schedule = config.get_fork_blob_schedule(end_header.timestamp);
     let fork = config.get_fork(end_header.timestamp);
     let (next_base_fee_per_gas, next_base_fee_per_blob_gas) =
-        project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
+        project_next_block_base_fee_values(
+            end_header,
+            config,
+            blob_schedule,
+            fork,
+            gas_ceil,
+            chain_extension,
+        )?;
     let u64_to_hex_str = |x: u64| format!("0x{x:x}");
     let u256_to_hex_str = |x: U256| format!("{x:#x}");
     let reward = if reward_percentiles.is_empty() {
@@ -619,7 +635,7 @@ impl FeeHistoryScan {
 
             let fork = config.get_fork(header.timestamp);
 
-            let blob_base_fee = blob_base_fee(&header, &config).ok_or_else(no_blob_base_fee)?;
+            let blob_base_fee = blob_base_fee(&header, &config).unwrap_or_default();
 
             base_fee_per_gas[idx] = header.base_fee_per_gas.unwrap_or_default();
             base_fee_per_blob_gas[idx] = blob_base_fee;
@@ -628,7 +644,14 @@ impl FeeHistoryScan {
 
             if block_number == end_block {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
-                    project_next_block_base_fee_values(&header, blob_schedule_opt, fork, gas_ceil)?;
+                    project_next_block_base_fee_values(
+                        &header,
+                        &config,
+                        blob_schedule_opt,
+                        fork,
+                        gas_ceil,
+                        None,
+                    )?;
             }
             // Only the rewards need the block's transactions, so its body is read
             // only when percentiles are requested.
@@ -671,33 +694,46 @@ impl FeeHistoryScan {
 // Project base_fee_per_gas and base_fee_per_blob_gas of next block, from provided block
 fn project_next_block_base_fee_values(
     header: &BlockHeader,
+    config: &ChainConfig,
     schedule: Option<ForkBlobSchedule>,
     fork: Fork,
     gas_ceil: u64,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<(u64, U256), RpcErr> {
-    // NOTE: Given that this client supports the Paris fork and later versions, we are sure that the next block
-    // will have the London update active, so the base fee calculation makes sense
-    // Geth performs a validation for this case:
-    // -> https://github.com/ethereum/go-ethereum/blob/master/eth/gasprice/feehistory.go#L93
-    let next_gas_limit = calc_gas_limit(header.gas_limit, gas_ceil);
-    let base_fee_per_gas = calculate_base_fee_per_gas(
-        next_gas_limit,
-        header.gas_limit,
-        header.gas_used,
-        header.base_fee_per_gas.unwrap_or_default(),
-        ELASTICITY_MULTIPLIER,
-    )
-    .ok_or_else(|| RpcErr::Internal("the next block has no valid base fee".to_owned()))?;
+    let base_fee_per_gas = if let Some(custom_bf) =
+        chain_extension.and_then(|ext| ext.calc_next_base_fee(header, config, gas_ceil))
+    {
+        custom_bf
+    } else if config
+        .london_block
+        .is_some_and(|london| header.number + 1 < london)
+    {
+        0
+    } else {
+        let next_gas_limit = calc_gas_limit(header.gas_limit, gas_ceil);
+        calculate_base_fee_per_gas(
+            next_gas_limit,
+            header.gas_limit,
+            header.gas_used,
+            header.base_fee_per_gas.unwrap_or_default(),
+            ELASTICITY_MULTIPLIER,
+        )
+        .ok_or_else(|| RpcErr::Internal("the next block has no valid base fee".to_owned()))?
+    };
     let base_fee_per_blob = match schedule {
-        Some(schedule) => {
-            let excess_blob_gas =
-                calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
+        Some(schedule) if header.excess_blob_gas.is_some() => {
+            let excess_blob_gas = match chain_extension
+                .and_then(|ext| ext.calc_next_excess_blob_gas(header, header.timestamp, config))
+            {
+                Some(ebg) => ebg,
+                None => calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
                     RpcErr::Internal("the next block has no valid excess blob gas".to_owned())
-                })?;
+                })?,
+            };
             calculate_base_fee_per_blob_gas(excess_blob_gas, schedule.base_fee_update_fraction)
                 .ok_or_else(no_blob_base_fee)?
         }
-        None => U256::zero(),
+        _ => U256::zero(),
     };
     Ok((base_fee_per_gas, base_fee_per_blob))
 }

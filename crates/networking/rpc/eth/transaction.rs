@@ -188,9 +188,17 @@ impl CallRequest {
             header
         };
         let chain_config = context.storage.get_chain_config();
+        let explicit_prev_randao = block_overrides.and_then(|b| b.random);
         // Built once and handed down. `None` means the call runs against the real header.
         let effective_header = match block_overrides.filter(|b| !b.is_empty()) {
-            Some(bo) => Some(bo.apply_to((*header).clone(), &chain_config)?),
+            Some(bo) => {
+                let mut hdr = bo.apply_to((*header).clone(), &chain_config)?;
+                if let Some(ext) = &context.blockchain.options.chain_extension {
+                    ext.apply_block_overrides(&mut hdr, bo.time.is_some(), bo.random)
+                        .map_err(RpcErr::BadParams)?;
+                }
+                Some(hdr)
+            }
             None => None,
         };
         // Acquire bounded queue + execution permit BEFORE cloning or moving call inputs.
@@ -226,6 +234,7 @@ impl CallRequest {
                     &transaction,
                     &header,
                     effective_header.as_ref(),
+                    explicit_prev_randao,
                     db,
                     &blockchain,
                     state_overrides.as_ref(),
@@ -236,6 +245,7 @@ impl CallRequest {
                     &transaction,
                     &header,
                     effective_header.as_ref(),
+                    explicit_prev_randao,
                     storage,
                     blockchain,
                     state_overrides.as_ref(),
@@ -348,12 +358,17 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
         else {
             return Ok(None);
         };
+        let block_timestamp = context
+            .storage
+            .get_block_header_by_hash(block_hash)?
+            .map(|h| h.timestamp);
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(block_hash),
             Some(self.transaction_index),
-        )?;
+        )?
+        .with_block_timestamp(block_timestamp);
         Ok(Some(tx))
     }
 }
@@ -415,8 +430,12 @@ async fn serialized_transaction(
         else {
             return Ok(None);
         };
+        let block_timestamp = storage
+            .get_block_header_by_hash(block_hash)?
+            .map(|h| h.timestamp);
         let transaction =
-            RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+            RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?
+                .with_block_timestamp(block_timestamp);
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -507,12 +526,17 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
         else {
             return Ok(None);
         };
+        let block_timestamp = context
+            .storage
+            .get_block_header_by_hash(self.block)?
+            .map(|h| h.timestamp);
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(self.block),
             Some(self.transaction_index),
-        )?;
+        )?
+        .with_block_timestamp(block_timestamp);
         Ok(Some(tx))
     }
 }
@@ -602,12 +626,16 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
+            let block_timestamp = storage
+                .get_block_header_by_hash(block_hash)?
+                .map(|h| h.timestamp);
             RpcTransaction::build(
                 tx,
                 Some(block_number),
                 Some(block_hash),
                 Some(index as usize),
             )?
+            .with_block_timestamp(block_timestamp)
         } else {
             let Some(tx) = context
                 .blockchain
@@ -1057,11 +1085,19 @@ impl TypedRpcHandler for EstimateGasRequest {
             return Err(block.not_found());
         };
         let chain_config = context.storage.get_chain_config();
+        let explicit_prev_randao = self.block_overrides.as_ref().and_then(|b| b.random);
         // Fork and the search ceiling have to come from the header the transaction will
         // actually execute against: a `time` override can cross a fork boundary and a
         // `gasLimit` override moves the ceiling. The account reads keep the real header.
         let effective_header = match self.block_overrides.as_ref().filter(|b| !b.is_empty()) {
-            Some(bo) => Some(bo.apply_to(block_header.clone(), &chain_config)?),
+            Some(bo) => {
+                let mut hdr = bo.apply_to(block_header.clone(), &chain_config)?;
+                if let Some(ext) = &context.blockchain.options.chain_extension {
+                    ext.apply_block_overrides(&mut hdr, bo.time.is_some(), bo.random)
+                        .map_err(RpcErr::BadParams)?;
+                }
+                Some(hdr)
+            }
             None => None,
         };
         let has_overrides = self.state_overrides.as_ref().is_some_and(|s| !s.is_empty())
@@ -1091,6 +1127,7 @@ impl TypedRpcHandler for EstimateGasRequest {
                 transaction,
                 block_header,
                 effective_header,
+                explicit_prev_randao,
                 state_overrides,
                 has_overrides,
                 chain_config,
@@ -1110,6 +1147,7 @@ struct GasEstimate {
     transaction: GenericTransaction,
     block_header: BlockHeader,
     effective_header: Option<BlockHeader>,
+    explicit_prev_randao: Option<H256>,
     state_overrides: Option<Arc<BTreeMap<Address, StateOverride>>>,
     has_overrides: bool,
     chain_config: ChainConfig,
@@ -1123,6 +1161,7 @@ impl GasEstimate {
             transaction,
             block_header,
             effective_header,
+            explicit_prev_randao,
             state_overrides,
             has_overrides,
             chain_config,
@@ -1134,6 +1173,7 @@ impl GasEstimate {
                 transaction,
                 &block_header,
                 effective_header.as_ref(),
+                explicit_prev_randao,
                 db.clone(),
                 blockchain,
                 state_overrides.as_ref(),
@@ -1170,6 +1210,7 @@ impl GasEstimate {
             let plain = simulate_tx_with_db(
                 &transaction,
                 &block_header,
+                None,
                 None,
                 db.clone(),
                 blockchain,
@@ -1287,9 +1328,11 @@ fn convert_state_overrides(
         return Ok(None);
     };
     let fork = chain_config.fork(effective_header.timestamp);
-    Ok(Some(Arc::new(
-        set.into_overrides(fork, blockchain.vm_type()?)?,
-    )))
+    Ok(Some(Arc::new(set.into_overrides_with_custom(
+        fork,
+        blockchain.vm_type()?,
+        |addr| blockchain.is_custom_precompile(addr, effective_header),
+    )?)))
 }
 
 /// Caps the estimation ceiling at the gas the sender can actually pay for.
@@ -1389,10 +1432,12 @@ pub(crate) fn simulation_gas_limit(
 /// `execution_gas_cap` says whether the EIP-8037 execution cap applies after Amsterdam:
 /// `eth_call` lifts it, `eth_estimateGas` keeps it so the estimate holds for a real
 /// transaction. The caller has already bounded `transaction.gas` by the RPC gas cap.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_tx_with_overrides(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
     effective_header: Option<&BlockHeader>,
+    explicit_prev_randao: Option<H256>,
     storage: Store,
     blockchain: Arc<Blockchain>,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
@@ -1406,6 +1451,7 @@ pub(crate) fn simulate_tx_with_overrides(
         transaction,
         real_header,
         effective_header,
+        explicit_prev_randao,
         inner,
         &blockchain,
         state_overrides,
@@ -1415,10 +1461,12 @@ pub(crate) fn simulate_tx_with_overrides(
 
 /// [`simulate_tx_with_overrides`] over `inner`, a database of `real_header`'s state the
 /// caller already holds, so repeated simulations against one block share its reads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
     effective_header: Option<&BlockHeader>,
+    explicit_prev_randao: Option<H256>,
     inner: DB,
     blockchain: &Blockchain,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
@@ -1434,9 +1482,11 @@ pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
     let raw_result = if state_overrides.is_some() || effective_header.is_some() {
         let overrides = state_overrides.cloned().unwrap_or_default();
         let mut vm = blockchain.new_overlaid_evm(inner, overrides, real_header.number)?;
+        vm.set_explicit_prev_randao_override(explicit_prev_randao);
         vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
     } else {
         let mut vm = blockchain.new_evm(inner)?;
+        vm.set_explicit_prev_randao_override(explicit_prev_randao);
         vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
     };
 
@@ -1479,6 +1529,16 @@ impl TypedRpcHandler for SendRawTransactionRequest {
         // BlockchainOptions::private_mempool flag controls whether the tx is
         // propagated to peers. P2P-received txs continue to use the
         // non-local methods elsewhere.
+        if let Some(ext) = &context.blockchain.options.chain_extension {
+            let tx_check = match self {
+                SendRawTransactionRequest::EIP4844(wrapped) => {
+                    Transaction::EIP4844Transaction(wrapped.tx.clone())
+                }
+                _ => self.to_transaction(),
+            };
+            ext.validate_rpc_transaction(&tx_check)
+                .map_err(RpcErr::ServerError)?;
+        }
         let hash = if let SendRawTransactionRequest::EIP4844(wrapped_blob_tx) = self {
             context
                 .blockchain

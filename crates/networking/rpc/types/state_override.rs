@@ -54,11 +54,26 @@ impl StateOverrideSet {
         fork: Fork,
         vm_type: VMType,
     ) -> Result<BTreeMap<Address, StateOverride>, RpcErr> {
+        self.into_overrides_with_custom(fork, vm_type, |_| None)
+    }
+
+    /// Like [`Self::into_overrides`], additionally consulting `is_custom_precompile` for
+    /// downstream chain precompiles (`Some(true)` = active precompile, `Some(false)` =
+    /// explicitly disabled even if standard Ethereum activates it at `fork`, `None` = defer
+    /// to standard [`is_precompile`]).
+    pub fn into_overrides_with_custom(
+        self,
+        fork: Fork,
+        vm_type: VMType,
+        is_custom_precompile: impl Fn(&Address) -> Option<bool>,
+    ) -> Result<BTreeMap<Address, StateOverride>, RpcErr> {
         for (address, ov) in &self.0 {
             let Some(destination) = ov.move_precompile_to else {
                 continue;
             };
-            if !is_precompile(address, fork, vm_type) {
+            let active = is_custom_precompile(address)
+                .unwrap_or_else(|| is_precompile(address, fork, vm_type));
+            if !active {
                 return Err(RpcErr::ServerError(format!(
                     "account {address:#x} is not a precompile, so movePrecompileToAddress \
                      cannot relocate it"

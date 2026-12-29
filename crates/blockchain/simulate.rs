@@ -1132,6 +1132,35 @@ impl Simulation<'_> {
             &self.chain_config,
             self.sim_config.validate,
         )?;
+        if let Some(ext) = &self.blockchain.options.chain_extension {
+            if block.spec.overrides.difficulty.is_none()
+                && let Some(diff) = ext.default_simulated_difficulty(parent)
+            {
+                header.difficulty = diff;
+            }
+            if block.spec.overrides.base_fee_per_gas.is_none()
+                && parent.base_fee_per_gas.is_some()
+                && self.sim_config.validate
+                && let Some(next_bf) =
+                    ext.calc_next_base_fee(parent, &self.chain_config, header.gas_limit)
+            {
+                header.base_fee_per_gas = Some(next_bf);
+            }
+            if block.spec.overrides.excess_blob_gas.is_none()
+                && self.chain_config.is_cancun_activated(header.timestamp)
+                && parent.excess_blob_gas.is_some()
+                && let Some(next_ebg) =
+                    ext.calc_next_excess_blob_gas(parent, header.timestamp, &self.chain_config)
+            {
+                header.excess_blob_gas = Some(next_ebg);
+            }
+            ext.apply_block_overrides(
+                &mut header,
+                true,
+                block.spec.overrides.prev_randao,
+            )
+            .map_err(SimulationError::InvalidParams)?;
+        }
         let parent_hash_write = self.can_run_ahead(&header, &block.spec)?;
         if parent_hash_write.is_none() {
             self.seal(&BlockChanges::default())?;
@@ -1380,6 +1409,7 @@ impl Simulation<'_> {
         // block derives a fresh active-precompile set instead of carrying relocations
         // forward.
         evm.set_precompile_moves(precompile_moves(&spec.state_overrides));
+        evm.set_explicit_prev_randao_override(spec.overrides.prev_randao);
         Ok(evm)
     }
 

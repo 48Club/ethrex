@@ -1018,6 +1018,18 @@ pub trait CustomRpcHandler: Send + Sync {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>,
     >;
+
+    /// Optional separate namespace allowlist for WebSocket connections (`--ws.api`).
+    /// When `None`, WebSocket connections inherit `RpcApiContext::allowed_namespaces`.
+    fn ws_allowed_namespaces(&self) -> Option<&Arc<HashSet<RpcNamespace>>> {
+        None
+    }
+
+    /// Optional HTTP CORS origin allowlist (`--http.corsdomain`).
+    /// When `None` (or containing `"*"`), permissive CORS headers are used.
+    fn cors_domains(&self) -> Option<&[String]> {
+        None
+    }
 }
 
 /// The pool engine behind `quote_*`, if `--quote.pairs` is set.
@@ -1944,11 +1956,12 @@ async fn bind_api_inner(
         );
     }
 
-    // All request headers allowed.
-    // All methods allowed.
-    // All origins allowed.
-    // All headers exposed.
-    let cors = CorsLayer::permissive();
+    let cors = build_cors_layer(
+        service_context
+            .custom_rpc_handler
+            .as_ref()
+            .and_then(|h| h.cors_domains()),
+    );
 
     // Serve WebSocket on the HTTP listener when both resolve to the same address, matching
     // geth/reth/nethermind. Merging requires exact SocketAddr equality. Conflicting
@@ -2461,6 +2474,12 @@ impl BoundRpc {
     /// to an ephemeral `:0` port).
     pub fn authrpc_local_addr(&self) -> std::io::Result<SocketAddr> {
         self.authrpc.0.local_addr()
+    }
+
+    /// Returns the actual bound local socket address of the standalone WebSocket listener when one
+    /// is enabled (`None` when WS is disabled or merged onto the HTTP listener).
+    pub fn ws_local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+        self.ws.as_ref().map(|(l, _)| l.local_addr()).transpose()
     }
 
     /// Returns a token cancelled once the Auth-RPC server has finished draining
@@ -3217,7 +3236,19 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
-    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ctx))
+    let ws_ctx = match ctx
+        .custom_rpc_handler
+        .as_ref()
+        .and_then(|h| h.ws_allowed_namespaces())
+    {
+        Some(ws_ns) => {
+            let mut cloned = (*ctx).clone();
+            cloned.allowed_namespaces = Arc::clone(ws_ns);
+            Arc::new(cloned)
+        }
+        None => ctx,
+    };
+    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ws_ctx))
 }
 
 /// Serves a public WebSocket connection as [`serve_websocket`] does, with each request
@@ -3458,7 +3489,9 @@ async fn serve_read_only_request(
             ))),
         );
     }
-    if let Err(err) = public_namespace(request, context) {
+    if request.method != "rpc_modules"
+        && let Err(err) = public_namespace(request, context)
+    {
         return response_parts(&request.id, Err(err));
     }
     match check_read_only_by_hash_canonical_guard(request, context) {
@@ -4831,8 +4864,55 @@ fn engine_not_on_http(method: &str) -> RpcErr {
     }
 }
 
+fn build_cors_layer(domains: Option<&[String]>) -> CorsLayer {
+    let Some(domains) = domains else {
+        return CorsLayer::permissive();
+    };
+    if domains.is_empty() || domains.iter().any(|d| d.trim() == "*") {
+        return CorsLayer::permissive();
+    }
+    let origins: Vec<axum::http::HeaderValue> = domains
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .filter_map(|d| axum::http::HeaderValue::from_str(d).ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
+}
+
+fn handle_rpc_modules(req: &RpcRequest, context: &RpcApiContext) -> Result<Value, RpcErr> {
+    if let Some(params) = req.params.as_deref()
+        && !params.is_empty()
+    {
+        return Err(RpcErr::BadParams(format!(
+            "Expected no params and {} were provided",
+            params.len()
+        )));
+    }
+    let mut names: Vec<&'static str> = context
+        .allowed_namespaces
+        .iter()
+        .filter(|&&ns| ns != RpcNamespace::Engine)
+        .map(|ns| ns.as_prefix())
+        .collect();
+    names.push("rpc");
+    names.sort_unstable();
+    names.dedup();
+    let mut map = serde_json::Map::with_capacity(names.len());
+    for name in names {
+        map.insert(name.to_string(), Value::String("1.0".to_string()));
+    }
+    Ok(Value::Object(map))
+}
+
 /// Handle requests that can come from either clients or other users
 pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+    if req.method == "rpc_modules" {
+        return handle_rpc_modules(req, &context);
+    }
     let namespace = public_namespace(req, &context)?;
     map_public_namespace(namespace, req, context).await
 }
@@ -4864,6 +4944,10 @@ pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
     context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
+    if req.method == "rpc_modules" {
+        return handle_rpc_modules(req, context).map(RpcOutput::Value);
+    }
+    let _ = public_namespace(req, context)?;
     if let Some(custom) = &context.custom_rpc_handler {
         if let Some(res) = custom.handle_raw_sync(req, context) {
             return res.map(RpcOutput::Raw);
@@ -4991,6 +5075,9 @@ async fn map_public_namespace(
         RpcNamespace::Net => map_net_requests(req, context).await,
         RpcNamespace::Mempool => map_mempool_requests(req, context),
         RpcNamespace::Testing => map_testing_requests(req, context).await,
+        RpcNamespace::Parlia | RpcNamespace::Miner => {
+            Err(RpcErr::MethodNotFound(req.method.clone()))
+        }
         #[cfg(feature = "quote")]
         RpcNamespace::Quote => map_quote_requests(req, context).await,
         // Unreachable: the guard above already returned. Kept so the match stays

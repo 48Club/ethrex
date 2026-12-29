@@ -8,11 +8,19 @@
 
 use std::fmt;
 
-use ethrex_common::{serde_utils, types::BlockHeader};
+use ethrex_common::{U256, serde_utils, types::BlockHeader};
 use serde::{
     Serialize, Serializer,
     ser::{Error, Impossible, SerializeMap, SerializeStruct},
 };
+
+/// Optional chain-specific RPC block/header fields serialized inline with zero DOM re-parsing
+/// (e.g. BNB Smart Chain `totalDifficulty` and `milliTimestamp`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RpcHeaderExtras {
+    pub total_difficulty: Option<U256>,
+    pub milli_timestamp: Option<u64>,
+}
 
 /// Writes the fields of the struct or map it is given into `M`, the object being written.
 /// Anything else is an error.
@@ -24,7 +32,23 @@ pub(crate) fn serialize_block_header_fields<M: SerializeMap>(
     header: &BlockHeader,
     map: &mut M,
 ) -> Result<(), M::Error> {
-    header.serialize(FlatFields(map))
+    serialize_block_header_fields_with_extras(header, RpcHeaderExtras::default(), map)
+}
+
+/// Writes the fields of `header` plus any present [`RpcHeaderExtras`] into `map`.
+pub(crate) fn serialize_block_header_fields_with_extras<M: SerializeMap>(
+    header: &BlockHeader,
+    extras: RpcHeaderExtras,
+    map: &mut M,
+) -> Result<(), M::Error> {
+    header.serialize(FlatFields(map))?;
+    if let Some(td) = &extras.total_difficulty {
+        map.serialize_entry("totalDifficulty", td)?;
+    }
+    if let Some(ms) = extras.milli_timestamp {
+        map.serialize_entry("milliTimestamp", &HexU64(ms))?;
+    }
+    Ok(())
 }
 
 /// A `u64` written as `serde_utils::u64::hex_str` writes it.

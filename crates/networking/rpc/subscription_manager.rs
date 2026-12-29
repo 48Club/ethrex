@@ -155,6 +155,10 @@ pub struct SubscriptionManager {
     task_subscribers: HashMap<String, (Sender<String>, CancellationToken)>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
+    /// Backing store for resolving optional chain-extension header extras (`totalDifficulty`).
+    store: Store,
+    /// Optional downstream chain extension for extra `newHeads` fields (`milliTimestamp`, `totalDifficulty`).
+    chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
 }
 
 /// Messages understood by the [`SubscriptionManager`].
@@ -243,8 +247,17 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
 impl SubscriptionManager {
     /// Spawn the actor and return a handle.
     pub fn spawn(store: Store) -> ActorRef<SubscriptionManager> {
+        Self::spawn_with_extension(store, None)
+    }
+
+    /// Spawn the actor with an optional downstream [`ethrex_blockchain::ChainExtension`] so
+    /// `newHeads` notifications carry chain-specific header fields (e.g. `milliTimestamp`).
+    pub fn spawn_with_extension(
+        store: Store,
+        chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
+    ) -> ActorRef<SubscriptionManager> {
         let (logs, commands) = mpsc::unbounded_channel();
-        tokio::spawn(serve_log_subscriptions(store, commands));
+        tokio::spawn(serve_log_subscriptions(store.clone(), commands));
         SubscriptionManager {
             subscribers: HashMap::new(),
             syncing_subscribers: HashMap::new(),
@@ -254,6 +267,8 @@ impl SubscriptionManager {
             log_subscribers: HashMap::new(),
             task_subscribers: HashMap::new(),
             logs,
+            store,
+            chain_extension,
         }
         .spawn()
     }
@@ -514,11 +529,22 @@ impl SubscriptionManager {
     }
 
     fn notify_new_head(&mut self, header: &BlockHeader) {
+        let hash = header.hash();
+        let extras = match &self.chain_extension {
+            Some(ext) => {
+                let (total_difficulty, milli_timestamp) =
+                    ext.rpc_header_extras(header, hash, &self.store);
+                crate::types::flat::RpcHeaderExtras {
+                    total_difficulty,
+                    milli_timestamp,
+                }
+            }
+            None => crate::types::flat::RpcHeaderExtras::default(),
+        };
         // The header with its hash, serialized once for every subscriber.
-        let result = match serde_json::to_string(&RpcHeader {
-            hash: header.hash(),
-            header: header.clone(),
-        }) {
+        let result = match serde_json::to_string(
+            &RpcHeader::new(hash, header.clone()).with_extras(extras),
+        ) {
             Ok(result) => result,
             Err(e) => {
                 warn!("Failed to serialize block header for newHeads: {e}");

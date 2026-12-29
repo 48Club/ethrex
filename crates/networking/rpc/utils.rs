@@ -342,6 +342,10 @@ pub enum RpcNamespace {
     /// Testing-only methods for fixture generation (exposed as `testing_*`).
     /// Disabled by default; must never be exposed on public-facing RPC APIs.
     Testing,
+    /// Parlia consensus inspection methods (`parlia_*`).
+    Parlia,
+    /// Local block-production control methods (`miner_*`).
+    Miner,
     /// Swap quotes from the node's own pool engine. Disabled by default.
     #[cfg(feature = "quote")]
     Quote,
@@ -362,6 +366,8 @@ impl RpcNamespace {
             RpcNamespace::Net => "net",
             RpcNamespace::Mempool => "txpool",
             RpcNamespace::Testing => "testing",
+            RpcNamespace::Parlia => "parlia",
+            RpcNamespace::Miner => "miner",
             #[cfg(feature = "quote")]
             RpcNamespace::Quote => "quote",
         }
@@ -378,6 +384,8 @@ impl RpcNamespace {
             "net" => Some(RpcNamespace::Net),
             "txpool" => Some(RpcNamespace::Mempool),
             "testing" => Some(RpcNamespace::Testing),
+            "parlia" => Some(RpcNamespace::Parlia),
+            "miner" => Some(RpcNamespace::Miner),
             #[cfg(feature = "quote")]
             "quote" => Some(RpcNamespace::Quote),
             _ => None,
@@ -762,6 +770,8 @@ mod tests {
             RpcNamespace::Net,
             RpcNamespace::Mempool,
             RpcNamespace::Testing,
+            RpcNamespace::Parlia,
+            RpcNamespace::Miner,
             #[cfg(feature = "quote")]
             RpcNamespace::Quote,
         ] {

@@ -319,6 +319,8 @@ pub fn all_namespaces_for_tests() -> HashSet<RpcNamespace> {
         RpcNamespace::Admin,
         RpcNamespace::Mempool,
         RpcNamespace::Testing,
+        RpcNamespace::Parlia,
+        RpcNamespace::Miner,
         #[cfg(feature = "quote")]
         RpcNamespace::Quote,
     ])

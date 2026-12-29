@@ -12,6 +12,7 @@ use crate::{
     types::{
         block::{RpcBlock, RpcHeader},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
+        flat::RpcHeaderExtras,
         receipt::{RpcReceipt, RpcReceiptBlockInfo, RpcReceiptTxInfo},
     },
     utils::RpcErr,
@@ -105,7 +106,14 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
         let Some((header, body)) = block_parts(storage, hash).await? else {
             return Ok(None);
         };
-        RpcBlock::build(header, body, hash, self.hydrated).map(Some)
+        let extras = header_extras_for(
+            context.blockchain.options.chain_extension.as_deref(),
+            &header,
+            hash,
+            storage,
+        );
+        RpcBlock::build(header, body, hash, self.hydrated)
+            .map(|b| Some(b.with_extras(extras)))
     }
 }
 
@@ -171,7 +179,14 @@ impl TypedRpcHandler for GetBlockByHashRequest {
         let Some((header, body)) = block_parts(storage, self.block).await? else {
             return Ok(None);
         };
-        RpcBlock::build(header, body, self.block, self.hydrated).map(Some)
+        let extras = header_extras_for(
+            context.blockchain.options.chain_extension.as_deref(),
+            &header,
+            self.block,
+            storage,
+        );
+        RpcBlock::build(header, body, self.block, self.hydrated)
+            .map(|b| Some(b.with_extras(extras)))
     }
 }
 
@@ -228,7 +243,13 @@ impl TypedRpcHandler for GetHeaderByNumberRequest {
             _ => return Ok(None),
         };
         let hash = header.hash();
-        Ok(Some(RpcHeader { hash, header }))
+        let extras = header_extras_for(
+            context.blockchain.options.chain_extension.as_deref(),
+            &header,
+            hash,
+            storage,
+        );
+        Ok(Some(RpcHeader::new(hash, header).with_extras(extras)))
     }
 }
 
@@ -259,10 +280,15 @@ impl TypedRpcHandler for GetHeaderByHashRequest {
         let Some(header) = storage.get_block_header_by_hash(self.block)? else {
             return Ok(None);
         };
-        Ok(Some(RpcHeader {
-            hash: self.block,
-            header,
-        }))
+        let extras = header_extras_for(
+            context.blockchain.options.chain_extension.as_deref(),
+            &header,
+            self.block,
+            storage,
+        );
+        Ok(Some(
+            RpcHeader::new(self.block, header).with_extras(extras),
+        ))
     }
 }
 
@@ -717,12 +743,18 @@ async fn serialized_block(
     let build = async {
         let storage = &context.storage;
         let reader = storage.clone();
+        let chain_ext = context.blockchain.options.chain_extension.clone();
+        let chain_ext_fallback = chain_ext.clone();
         let read_and_built = run_build(context, false, move || {
             let Some(header) = reader.get_block_header_by_hash(hash)? else {
                 return Ok(BlockRead::MissingHeader);
             };
+            let extras = header_extras_for(chain_ext.as_deref(), &header, hash, &reader);
             match reader.get_block_body_by_hash_sync(hash)? {
-                Some(body) => serialize_block(header, body, hash, hydrated).map(BlockRead::Built),
+                Some(body) => {
+                    serialize_block_with_extras(header, body, hash, hydrated, extras)
+                        .map(BlockRead::Built)
+                }
                 None => Ok(BlockRead::MissingBody(Box::new(header))),
             }
         })
@@ -737,8 +769,11 @@ async fn serialized_block(
             return Ok(None);
         };
         let inline = body.transactions.is_empty();
+        let reader = storage.clone();
         run_build(context, inline, move || {
-            serialize_block(header, body, hash, hydrated)
+            let extras =
+                header_extras_for(chain_ext_fallback.as_deref(), &header, hash, &reader);
+            serialize_block_with_extras(header, body, hash, hydrated, extras)
         })
         .await
         .map(Some)
@@ -747,20 +782,39 @@ async fn serialized_block(
     Ok(block.map_or_else(null_output, RpcOutput::Raw))
 }
 
+#[inline]
+fn header_extras_for(
+    chain_ext: Option<&dyn ethrex_blockchain::ChainExtension>,
+    header: &BlockHeader,
+    hash: BlockHash,
+    store: &Store,
+) -> RpcHeaderExtras {
+    let Some(ext) = chain_ext else {
+        return RpcHeaderExtras::default();
+    };
+    let (total_difficulty, milli_timestamp) = ext.rpc_header_extras(header, hash, store);
+    RpcHeaderExtras {
+        total_difficulty,
+        milli_timestamp,
+    }
+}
+
 /// Block `hash` serialized as `eth_getBlockByHash` answers it, with full transactions if
 /// `hydrated`. Without them the transactions are only hashed, which takes too little to be
 /// worth the build pool; with them each one's sender is recovered, on the build pool for a
 /// large block. Call from a blocking context.
-fn serialize_block(
+fn serialize_block_with_extras(
     header: BlockHeader,
     body: BlockBody,
     hash: BlockHash,
     hydrated: bool,
+    extras: RpcHeaderExtras,
 ) -> Result<Bytes, RpcErr> {
     if hydrated {
-        RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
+        RpcBlock::serialize_hydrated_in_parallel_with_extras(header, body, hash, extras)
+            .map(Bytes::from)
     } else {
-        serialize_result(&RpcBlock::build(header, body, hash, false)?)
+        serialize_result(&RpcBlock::build(header, body, hash, false)?.with_extras(extras))
     }
 }
 

@@ -203,6 +203,8 @@ pub enum MempoolError {
     L2OnlyTransactionType,
     #[error("KZG verification queue is full; try again later")]
     KzgVerificationOverloaded,
+    #[error("{0}")]
+    Rejected(String),
 }
 
 impl From<FrameValidationError> for MempoolError {

@@ -30,7 +30,9 @@ use crate::{
         block::{BLOCK_FIXED_JSON_LEN_BOUND, WITHDRAWAL_JSON_LEN_BOUND},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
-        flat::{HexBytes, HexU64, ListOf, serialize_block_header_fields},
+        flat::{
+            HexBytes, HexU64, ListOf, RpcHeaderExtras, serialize_block_header_fields_with_extras,
+        },
         receipt::RpcLogRef,
         state_override::StateOverrideSet,
         transaction::RpcTransactionRef,
@@ -79,21 +81,26 @@ pub struct BlockStateCall {
 /// returned: each block as `eth_getBlockByHash` gives one, with its `calls` after it.
 struct StreamingSimulatedBlocks<'a> {
     blocks: &'a [SimulatedBlock],
+    extras: &'a [RpcHeaderExtras],
     /// Whether blocks have their transactions whole or as hashes.
     full_transactions: bool,
 }
 
 impl Serialize for StreamingSimulatedBlocks<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.blocks.iter().map(|simulated| StreamingBlock {
-            simulated,
-            full_transactions: self.full_transactions,
+        serializer.collect_seq(self.blocks.iter().enumerate().map(|(i, simulated)| {
+            StreamingBlock {
+                simulated,
+                extras: self.extras.get(i).copied().unwrap_or_default(),
+                full_transactions: self.full_transactions,
+            }
         }))
     }
 }
 
 struct StreamingBlock<'a> {
     simulated: &'a SimulatedBlock,
+    extras: RpcHeaderExtras,
     full_transactions: bool,
 }
 
@@ -114,7 +121,7 @@ impl Serialize for StreamingBlock<'_> {
         map.serialize_entry("hash", block_hash)?;
         // The block's RLP length, measured without copying it.
         map.serialize_entry("size", &HexU64(block.length() as u64))?;
-        serialize_block_header_fields(header, &mut map)?;
+        serialize_block_header_fields_with_extras(header, self.extras, &mut map)?;
         if self.full_transactions {
             // The signatures of simulated transactions are zeroed, so their senders come from
             // the engine.
@@ -124,6 +131,7 @@ impl Serialize for StreamingBlock<'_> {
                     tx,
                     block_number: Some(header.number),
                     block_hash: Some(*block_hash),
+                    block_timestamp: Some(header.timestamp),
                     from: senders.get(index).copied().unwrap_or_default(),
                     hash: tx.hash(&NativeCrypto),
                     transaction_index: Some(index as u64),
@@ -134,10 +142,12 @@ impl Serialize for StreamingBlock<'_> {
             map.serialize_entry("transactions", &ListOf(hashes))?;
         }
         map.serialize_entry::<_, [H256]>("uncles", &[])?;
-        map.serialize_entry(
-            "withdrawals",
-            body.withdrawals.as_deref().unwrap_or_default(),
-        )?;
+        if header.withdrawals_root.is_some() || body.withdrawals.is_some() {
+            map.serialize_entry(
+                "withdrawals",
+                body.withdrawals.as_deref().unwrap_or_default(),
+            )?;
+        }
         // `logIndex` counts through the logs of all the block's calls.
         let calls = calls
             .iter()
@@ -230,7 +240,7 @@ const HASH_JSON_LEN_BOUND: usize = 69;
 
 /// Most bytes a transaction's fields of fixed length take written with their keys, and the
 /// keys and brackets of its lists: about 1.1 KB with every quantity at its longest.
-const TRANSACTION_FIXED_JSON_LEN_BOUND: usize = 1280;
+const TRANSACTION_FIXED_JSON_LEN_BOUND: usize = 1344;
 
 /// Most bytes an access list entry takes written without its storage keys, some 75, and an
 /// authorization, some 400 with every quantity at its longest.
@@ -440,14 +450,16 @@ impl EthSimulateRequest {
         )
         .await?;
         let return_full_transactions = self.payload.return_full_transactions;
+        let base_hash = base_header.hash();
         let mut request = SimulationRequest {
             blocks: block_state_calls_to_specs(
                 self.payload.block_state_calls,
                 &base_header,
                 &chain_config,
                 vm_type,
+                context.blockchain.options.chain_extension.as_deref(),
             )?,
-            base: base_header,
+            base: base_header.clone(),
             validation: self.payload.validation,
             trace_transfers: self.payload.trace_transfers,
             gas_cap: context.rpc_gas_cap,
@@ -457,6 +469,7 @@ impl EthSimulateRequest {
             .checked_sub(started.elapsed())
             .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
+        let storage = context.storage.clone();
 
         // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
         // with cooperative cancellation so a timed-out simulation stops promptly instead of
@@ -473,8 +486,24 @@ impl EthSimulateRequest {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
                 }
+                let mut extras_vec = Vec::with_capacity(simulated.len());
+                if let Some(ext) = &blockchain.options.chain_extension {
+                    let mut running_td = ext
+                        .rpc_header_extras(&base_header, base_hash, &storage)
+                        .0;
+                    for sim_blk in &simulated {
+                        let (td, ms) =
+                            ext.simulated_header_extras(&sim_blk.block.header, running_td);
+                        running_td = td;
+                        extras_vec.push(RpcHeaderExtras {
+                            total_difficulty: td,
+                            milli_timestamp: ms,
+                        });
+                    }
+                }
                 let blocks = StreamingSimulatedBlocks {
                     blocks: &simulated,
+                    extras: &extras_vec,
                     full_transactions: return_full_transactions,
                 };
                 // Refused before it is written: a response takes about twice the memory of what it
@@ -504,6 +533,7 @@ fn block_state_calls_to_specs(
     base_header: &ethrex_common::types::BlockHeader,
     chain_config: &ChainConfig,
     vm_type: VMType,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<Vec<SimulationBlockSpec>, RpcErr> {
     let mut specs = Vec::with_capacity(entries.len());
     let mut prev_number = base_header.number;
@@ -559,9 +589,11 @@ fn block_state_calls_to_specs(
         prev_timestamp = timestamp;
         specs.push(block_state_call_to_spec(
             entry,
+            number,
             timestamp,
             chain_config,
             vm_type,
+            chain_extension,
         )?);
     }
     Ok(specs)
@@ -576,9 +608,11 @@ fn block_state_calls_to_specs(
 /// header, so it honors `withdrawals`, which `apply_to` rejects.
 fn block_state_call_to_spec(
     entry: BlockStateCall,
+    number: u64,
     timestamp: u64,
     chain_config: &ChainConfig,
     vm_type: VMType,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<SimulationBlockSpec, RpcErr> {
     let block_overrides = entry.block_overrides.unwrap_or_default();
     // Every field is mapped across by hand below, so anything left unmapped would parse
@@ -596,9 +630,18 @@ fn block_state_call_to_spec(
     }
     let excess_blob_gas = block_overrides.resolved_excess_blob_gas(chain_config, timestamp);
     let fork = chain_config.fork(timestamp);
+    let probe_header = ethrex_common::types::BlockHeader {
+        number,
+        timestamp,
+        ..Default::default()
+    };
     let state_overrides = entry
         .state_overrides
-        .map(|set| set.into_overrides(fork, vm_type))
+        .map(|set| {
+            set.into_overrides_with_custom(fork, vm_type, |addr| {
+                chain_extension.and_then(|ext| ext.is_custom_precompile(addr, &probe_header))
+            })
+        })
         .transpose()?
         .unwrap_or_default();
     Ok(SimulationBlockSpec {
@@ -808,6 +851,7 @@ mod response_oracle {
             // in simulated transactions — build the full body from the engine's
             // out-of-band senders instead.
             let size = simulated.block.length() as u64;
+            let block_timestamp = simulated.block.header.timestamp;
             let transactions = simulated
                 .block
                 .body
@@ -824,16 +868,23 @@ mod response_oracle {
                         simulated.senders.get(index).copied().unwrap_or_default(),
                         hash,
                     )
+                    .with_block_timestamp(Some(block_timestamp))
                 })
                 .collect();
+            let withdrawals = if simulated.block.header.withdrawals_root.is_some() {
+                Some(simulated.block.body.withdrawals.unwrap_or_default())
+            } else {
+                simulated.block.body.withdrawals
+            };
             RpcBlock {
                 hash: block_hash,
                 size,
                 header: simulated.block.header,
+                extras: RpcHeaderExtras::default(),
                 body: BlockBodyWrapper::Full(FullBlockBody {
                     transactions,
                     uncles: Vec::new(),
-                    withdrawals: simulated.block.body.withdrawals.unwrap_or_default(),
+                    withdrawals,
                 }),
             }
         } else {
@@ -982,7 +1033,7 @@ mod tests {
             prague_time: Some(1000),
             ..Default::default()
         };
-        let specs = block_state_calls_to_specs(entries, &base, &chain_config, VMType::L1)
+        let specs = block_state_calls_to_specs(entries, &base, &chain_config, VMType::L1, None)
             .expect("the second block is at Prague activation");
         assert_eq!(
             specs[1].state_overrides[&Address::from_low_u64_be(0x0b)].move_precompile_to,
@@ -1128,6 +1179,7 @@ mod tests {
         };
         let value = serde_json::to_value(StreamingSimulatedBlocks {
             blocks: &[simulated],
+            extras: &[],
             full_transactions: false,
         })
         .unwrap();
@@ -1342,6 +1394,7 @@ mod tests {
             for full_transactions in [false, true] {
                 let answer = StreamingSimulatedBlocks {
                     blocks,
+                    extras: &[],
                     full_transactions,
                 };
                 let expected = response_oracle::json(&answer).unwrap();
@@ -1365,6 +1418,7 @@ mod tests {
         let logged: Vec<Value> = serde_json::from_str(
             &response_oracle::json(&StreamingSimulatedBlocks {
                 blocks: &chains[1][5..6],
+                extras: &[],
                 full_transactions: false,
             })
             .unwrap(),
@@ -1392,6 +1446,7 @@ mod tests {
             };
             let answer = StreamingSimulatedBlocks {
                 blocks: &[simulated_block(&header, transactions, None, calls)],
+                extras: &[],
                 full_transactions,
             };
             let written = serde_json::to_vec(&answer).unwrap().len();
@@ -1456,6 +1511,7 @@ mod tests {
             &base_header,
             &chain_config,
             VMType::L1,
+            None,
         )
         .unwrap_err();
         assert_eq!(error_code(err), -32602);
@@ -1473,6 +1529,7 @@ mod tests {
             &base_header,
             &chain_config,
             VMType::L1,
+            None,
         )
         .unwrap_err();
         assert_eq!(error_code(err), -32602);

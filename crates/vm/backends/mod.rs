@@ -90,6 +90,19 @@ impl Evm {
         self.db.precompile_moves = (!moves.is_empty()).then(|| Arc::new(moves));
     }
 
+    /// Record (or clear) an explicit `BlockOverrides.prevRandao` override on any installed
+    /// [`CustomPrecompiles`](ethrex_levm::precompiles::CustomPrecompiles).
+    pub fn set_explicit_prev_randao_override(&mut self, prev_randao: Option<ethrex_common::H256>) {
+        if let Some(next) = self
+            .db
+            .custom_precompiles
+            .as_ref()
+            .and_then(|c| c.with_explicit_prev_randao(prev_randao))
+        {
+            self.db.custom_precompiles = Some(next);
+        }
+    }
+
     /// Lets this EVM's system calls apply what the canonical system contracts do without
     /// interpreting their code (see [`GeneralizedDatabase::native_system_contracts`]).
     ///

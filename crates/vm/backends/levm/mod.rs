@@ -23347,7 +23347,7 @@ impl LEVM {
         let config = EVMConfig::new_from_chain_config(&chain_config, block_header);
         let base_blob_fee_per_gas =
             get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?;
-        Self::setup_env_with_config(
+        let mut env = Self::setup_env_with_config(
             tx,
             tx_sender,
             block_header,
@@ -23355,7 +23355,15 @@ impl LEVM {
             chain_config.chain_id,
             vm_type,
             base_blob_fee_per_gas,
-        )
+        )?;
+        if let Some(custom) = db.custom_precompiles.as_deref() {
+            let tx_to = match tx.to() {
+                TxKind::Call(a) => Some(a),
+                TxKind::Create => None,
+            };
+            custom.configure_environment(&mut env, block_header, Some(tx), tx_to, true)?;
+        }
+        Ok(env)
     }
 
     /// Per-tx `Environment` builder that takes the block-invariant `EVMConfig` and
@@ -23476,6 +23484,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         stateless_validator: Option<&dyn StatelessValidator>,
     ) -> Result<ExecutionReport, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         let env = Self::setup_env(tx, tx_sender, block_header, db, vm_type)?;
         let mut vm = VM::new(
             env,
@@ -23535,7 +23544,33 @@ impl LEVM {
         trace_eth_transfers: bool,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ExecutionReport, SimulationTxError> {
-        let mut env = Self::setup_env(tx, tx_sender, block_header, db, vm_type)?;
+        refresh_custom_precompiles_for_header(db, block_header);
+        let chain_config = db.store.get_chain_config().map_err(VMError::from)?;
+        let config = EVMConfig::new_from_chain_config(&chain_config, block_header);
+        let base_blob_fee_per_gas =
+            get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?;
+        let mut env = Self::setup_env_with_config(
+            tx,
+            tx_sender,
+            block_header,
+            config,
+            chain_config.chain_id,
+            vm_type,
+            base_blob_fee_per_gas,
+        )?;
+        if let Some(custom) = db.custom_precompiles.as_deref() {
+            let tx_to = match tx.to() {
+                TxKind::Call(a) => Some(a),
+                TxKind::Create => None,
+            };
+            custom.configure_environment(
+                &mut env,
+                block_header,
+                Some(tx),
+                tx_to,
+                false,
+            )?;
+        }
         // The sender-is-EOA check is always skipped in eth_simulateV1; nonce
         // enforcement only applies with `validation: true`.
         env.disable_sender_eoa_check = true;
@@ -23838,6 +23873,7 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         execution_gas_cap: ExecutionGasCap,
     ) -> Result<ExecutionResult, EvmError> {
+        refresh_custom_precompiles_for_header(db, block_header);
         // `env_from_generic` already relaxes the admission-only validations for every
         // simulation RPC, the gas allowance included. `block_gas_limit` keeps the block's
         // real value there: the GASLIMIT opcode reads it, so overwriting it would make
@@ -24331,6 +24367,7 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
     ) -> Result<(ExecutionResult, AccessList), VMError> {
+        refresh_custom_precompiles_for_header(db, header);
         // The result is an EIP-2930 access list, so the request is invalid on a block
         // before Berlin, whatever fields the call sets.
         let berlin_block = db.store.get_chain_config()?.berlin_block;
@@ -24878,7 +24915,28 @@ pub(crate) fn env_from_generic(
         fee_sink_override: None,
         prohibit_coinbase_execution: false,
         eip7702_skip_authority: None,
-    })
+    };
+    if let Some(custom) = db.custom_precompiles.as_deref() {
+        let tx_to = match &tx.to {
+            TxKind::Call(a) => Some(*a),
+            TxKind::Create => None,
+        };
+        custom.configure_environment(&mut env, header, None, tx_to, false)?;
+    }
+    Ok(env)
+}
+
+pub(crate) fn refresh_custom_precompiles_for_header(
+    db: &mut GeneralizedDatabase,
+    header: &BlockHeader,
+) {
+    if let Some(next) = db
+        .custom_precompiles
+        .as_ref()
+        .and_then(|c| c.for_header(header))
+    {
+        db.custom_precompiles = Some(next);
+    }
 }
 
 /// Build a synthetic `Transaction` from a `GenericTransaction` for simulation paths.

@@ -492,6 +492,38 @@ pub trait CustomPrecompiles: Send + Sync {
     ) -> Option<StatefulPrecompileOutcome> {
         None
     }
+
+    /// Resolve an updated [`CustomPrecompiles`] instance for `header` (used by historical and
+    /// block-overridden RPC calls/simulations/traces where the target block differs from head).
+    fn for_header(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+    ) -> Option<std::sync::Arc<dyn CustomPrecompiles>> {
+        None
+    }
+
+    /// Return a copy of [`CustomPrecompiles`] carrying an explicit `BlockOverrides.prevRandao`
+    /// override (`None` clears any previous explicit override).
+    fn with_explicit_prev_randao(
+        &self,
+        _prev_randao: Option<H256>,
+    ) -> Option<std::sync::Arc<dyn CustomPrecompiles>> {
+        None
+    }
+
+    /// Customize a transaction/call [`Environment`](crate::environment::Environment) built for
+    /// `header` (e.g. BSC `prev_randao` / `DIFFICULTY` opcode `0x44`, `fee_sink_override`,
+    /// `prohibit_coinbase_execution`, Nano blacklist checks, and EIP-7702 authority skips).
+    fn configure_environment(
+        &self,
+        _env: &mut crate::environment::Environment,
+        _header: &ethrex_common::types::BlockHeader,
+        _tx: Option<&ethrex_common::types::Transaction>,
+        _tx_to: Option<Address>,
+        _is_onchain_replay: bool,
+    ) -> Result<(), VMError> {
+        Ok(())
+    }
 }
 
 /// [`is_precompile`], honoring any simulation-only precompile relocations and optional

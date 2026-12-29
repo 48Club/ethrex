@@ -8,7 +8,7 @@ use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
     cache::map_in_order,
-    types::flat::{HexU64, serialize_block_header_fields},
+    types::flat::{HexU64, RpcHeaderExtras, serialize_block_header_fields_with_extras},
     utils::RpcErr,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
@@ -24,6 +24,8 @@ pub struct RpcBlock {
     pub size: u64,
     #[serde(flatten)]
     pub header: BlockHeader,
+    #[serde(skip)]
+    pub extras: RpcHeaderExtras,
     #[serde(flatten)]
     pub body: BlockBodyWrapper,
 }
@@ -34,17 +36,21 @@ impl Serialize for RpcBlock {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("hash", &self.hash)?;
         map.serialize_entry("size", &HexU64(self.size))?;
-        serialize_block_header_fields(&self.header, &mut map)?;
+        serialize_block_header_fields_with_extras(&self.header, self.extras, &mut map)?;
         match &self.body {
             BlockBodyWrapper::Full(body) => {
                 map.serialize_entry("transactions", &body.transactions)?;
                 map.serialize_entry("uncles", &body.uncles)?;
-                map.serialize_entry("withdrawals", &body.withdrawals)?;
+                if let Some(withdrawals) = &body.withdrawals {
+                    map.serialize_entry("withdrawals", withdrawals)?;
+                }
             }
             BlockBodyWrapper::OnlyHashes(body) => {
                 map.serialize_entry("transactions", &body.transactions)?;
                 map.serialize_entry("uncles", &body.uncles)?;
-                map.serialize_entry("withdrawals", &body.withdrawals)?;
+                if let Some(withdrawals) = &body.withdrawals {
+                    map.serialize_entry("withdrawals", withdrawals)?;
+                }
             }
         }
         map.end()
@@ -57,9 +63,10 @@ struct HydratedBlockJson<'a> {
     hash: H256,
     size: u64,
     header: &'a BlockHeader,
+    extras: RpcHeaderExtras,
     transactions: &'a [Box<RawValue>],
     uncles: &'a [H256],
-    withdrawals: &'a [Withdrawal],
+    withdrawals: Option<&'a [Withdrawal]>,
 }
 
 impl Serialize for HydratedBlockJson<'_> {
@@ -67,10 +74,12 @@ impl Serialize for HydratedBlockJson<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("hash", &self.hash)?;
         map.serialize_entry("size", &HexU64(self.size))?;
-        serialize_block_header_fields(self.header, &mut map)?;
+        serialize_block_header_fields_with_extras(self.header, self.extras, &mut map)?;
         map.serialize_entry("transactions", self.transactions)?;
         map.serialize_entry("uncles", self.uncles)?;
-        map.serialize_entry("withdrawals", self.withdrawals)?;
+        if let Some(withdrawals) = self.withdrawals {
+            map.serialize_entry("withdrawals", withdrawals)?;
+        }
         map.end()
     }
 }
@@ -103,25 +112,40 @@ impl HydratedBlockJson<'_> {
             .saturating_add(self.uncles.len().saturating_mul(UNCLE_JSON_LEN_BOUND))
             .saturating_add(
                 self.withdrawals
-                    .len()
-                    .saturating_mul(WITHDRAWAL_JSON_LEN_BOUND),
+                    .map_or(0, |w| w.len().saturating_mul(WITHDRAWAL_JSON_LEN_BOUND)),
             )
     }
 }
 
 /// A header with its hash, the header's fields written inline as the header writes them
-/// (see [`serialize_block_header_fields`]).
+/// (see [`serialize_block_header_fields_with_extras`]).
 #[derive(Debug)]
 pub struct RpcHeader {
     pub hash: H256,
     pub header: BlockHeader,
+    pub extras: RpcHeaderExtras,
+}
+
+impl RpcHeader {
+    pub fn new(hash: H256, header: BlockHeader) -> Self {
+        Self {
+            hash,
+            header,
+            extras: RpcHeaderExtras::default(),
+        }
+    }
+
+    pub fn with_extras(mut self, extras: RpcHeaderExtras) -> Self {
+        self.extras = extras;
+        self
+    }
 }
 
 impl Serialize for RpcHeader {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("hash", &self.hash)?;
-        serialize_block_header_fields(&self.header, &mut map)?;
+        serialize_block_header_fields_with_extras(&self.header, self.extras, &mut map)?;
         map.end()
     }
 }
@@ -137,7 +161,8 @@ pub enum BlockBodyWrapper {
 pub struct FullBlockBody {
     pub transactions: Vec<RpcTransaction>,
     pub uncles: Vec<H256>,
-    pub withdrawals: Vec<Withdrawal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawals: Option<Vec<Withdrawal>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,7 +170,8 @@ pub struct OnlyHashesBlockBody {
     // Only tx hashes
     pub transactions: Vec<H256>,
     pub uncles: Vec<H256>,
-    pub withdrawals: Vec<Withdrawal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawals: Option<Vec<Withdrawal>>,
 }
 
 impl TryInto<Block> for RpcBlock {
@@ -159,19 +185,41 @@ impl TryInto<Block> for RpcBlock {
         };
 
         let transactions = block_body.transactions.into_iter().map(|t| t.tx).collect();
+        let withdrawals = if self.header.withdrawals_root.is_some() {
+            Some(block_body.withdrawals.unwrap_or_default())
+        } else {
+            block_body.withdrawals
+        };
 
         Ok(Block {
             header: self.header,
             body: BlockBody {
                 transactions,
                 ommers: Vec::new(),
-                withdrawals: Some(block_body.withdrawals),
+                withdrawals,
             },
         })
     }
 }
 
+#[inline]
+fn rpc_block_withdrawals(
+    header: &BlockHeader,
+    withdrawals: Option<Vec<Withdrawal>>,
+) -> Option<Vec<Withdrawal>> {
+    if header.withdrawals_root.is_some() {
+        Some(withdrawals.unwrap_or_default())
+    } else {
+        withdrawals
+    }
+}
+
 impl RpcBlock {
+    pub fn with_extras(mut self, extras: RpcHeaderExtras) -> Self {
+        self.extras = extras;
+        self
+    }
+
     pub fn build(
         header: BlockHeader,
         body: BlockBody,
@@ -181,9 +229,15 @@ impl RpcBlock {
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
-        let Block { header, body } = block;
+        let Block { header, mut body } = block;
+        body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
         let body_wrapper = if full_transactions {
-            BlockBodyWrapper::Full(FullBlockBody::from_body(body, header.number, hash)?)
+            BlockBodyWrapper::Full(FullBlockBody::from_body_with_timestamp(
+                body,
+                header.number,
+                hash,
+                Some(header.timestamp),
+            )?)
         } else {
             BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
                 transactions: body
@@ -192,7 +246,7 @@ impl RpcBlock {
                     .map(|t| t.hash(&NativeCrypto))
                     .collect(),
                 uncles: body.ommers.iter().map(|ommer| ommer.hash()).collect(),
-                withdrawals: body.withdrawals.unwrap_or_default(),
+                withdrawals: body.withdrawals,
             })
         };
 
@@ -200,6 +254,7 @@ impl RpcBlock {
             hash,
             size: size as u64,
             header,
+            extras: RpcHeaderExtras::default(),
             body: body_wrapper,
         })
     }
@@ -213,15 +268,31 @@ impl RpcBlock {
         body: BlockBody,
         hash: H256,
     ) -> Result<Vec<u8>, RpcErr> {
+        Self::serialize_hydrated_in_parallel_with_extras(
+            header,
+            body,
+            hash,
+            RpcHeaderExtras::default(),
+        )
+    }
+
+    pub(crate) fn serialize_hydrated_in_parallel_with_extras(
+        header: BlockHeader,
+        body: BlockBody,
+        hash: H256,
+        extras: RpcHeaderExtras,
+    ) -> Result<Vec<u8>, RpcErr> {
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
         let Block { header, body } = block;
         let number = header.number;
+        let timestamp = header.timestamp;
         let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
-        let withdrawals = body.withdrawals.unwrap_or_default();
+        let withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
         let transactions = map_in_order(body.transactions, |index, tx| {
-            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?;
+            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?
+                .with_block_timestamp(Some(timestamp));
             serde_json::value::to_raw_value(&tx)
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         })?;
@@ -229,9 +300,10 @@ impl RpcBlock {
             hash,
             size: size as u64,
             header: &header,
+            extras,
             transactions: &transactions,
             uncles: &uncles,
-            withdrawals: &withdrawals,
+            withdrawals: withdrawals.as_deref(),
         };
         let mut json = Vec::with_capacity(block.json_len_bound());
         serde_json::to_writer(&mut json, &block)
@@ -248,20 +320,27 @@ impl FullBlockBody {
         block_number: BlockNumber,
         block_hash: BlockHash,
     ) -> Result<FullBlockBody, RpcErr> {
+        Self::from_body_with_timestamp(body, block_number, block_hash, None)
+    }
+
+    pub fn from_body_with_timestamp(
+        body: BlockBody,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        block_timestamp: Option<u64>,
+    ) -> Result<FullBlockBody, RpcErr> {
         let uncles = body.ommers.iter().map(|ommer| ommer.hash()).collect();
         let mut transactions = Vec::with_capacity(body.transactions.len());
         for (index, tx) in body.transactions.into_iter().enumerate() {
-            transactions.push(RpcTransaction::build(
-                tx,
-                Some(block_number),
-                Some(block_hash),
-                Some(index),
-            )?);
+            transactions.push(
+                RpcTransaction::build(tx, Some(block_number), Some(block_hash), Some(index))?
+                    .with_block_timestamp(block_timestamp),
+            );
         }
         Ok(FullBlockBody {
             transactions,
             uncles,
-            withdrawals: body.withdrawals.unwrap_or_default(),
+            withdrawals: body.withdrawals,
         })
     }
 }
@@ -364,7 +443,7 @@ pub(crate) mod test {
         let hash = block_header.hash();
 
         let block = RpcBlock::build(block_header, block_body, hash, true).unwrap();
-        let expected_block = r#"{"hash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","size":"0x2f7","parentHash":"0x48e29e7357408113a4166e04e9f1aeff0680daa2b97ba93df6512a73ddf7a154","sha3Uncles":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347","miner":"0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba","stateRoot":"0x9de6f95cb4ff4ef22a73705d6ba38c4b927c7bca9887ef5d24a734bb863218d9","transactionsRoot":"0x578602b2b7e3a3291c3eefca3a08bc13c0d194f9845a39b6f3bcf843d9fed79d","receiptsRoot":"0x035d56bac3f47246c5eed0e6642ca40dc262f9144b582f058bc23ded72aa72fa","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","difficulty":"0x0","number":"0x1","gasLimit":"0x16345785d8a0000","gasUsed":"0xa8de","timestamp":"0x3e8","extraData":"0x","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","baseFeePerGas":"0x7","withdrawalsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","blobGasUsed":"0x0","excessBlobGas":"0x0","parentBeaconBlockRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","requestsHash":"0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470","transactions":[{"type":"0x2","nonce":"0x0","to":"0x6177843db3138ae69679a54b95cf345ed759450d","gas":"0xf618","value":"0xaa87bee538000","input":"0x307831353638","maxPriorityFeePerGas":"0x11","maxFeePerGas":"0x4e","gasPrice":"0x4e","accessList":[{"address":"0x6177843db3138ae69679a54b95cf345ed759450d","storageKeys":[]}],"chainId":"0x301824","yParity":"0x0","v":"0x0","r":"0x151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65d","s":"0x64c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4","blockNumber":"0x1","blockHash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","from":"0x35af8ea983a3ba94c655e19b82b932a30d6b9558","hash":"0x0b8c8f37731d9493916b06d666c3fd5dee2c3bbda06dfe866160d717e00dda91","transactionIndex":"0x0"}],"uncles":[],"withdrawals":[]}"#;
+        let expected_block = r#"{"hash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","size":"0x2f7","parentHash":"0x48e29e7357408113a4166e04e9f1aeff0680daa2b97ba93df6512a73ddf7a154","sha3Uncles":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347","miner":"0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba","stateRoot":"0x9de6f95cb4ff4ef22a73705d6ba38c4b927c7bca9887ef5d24a734bb863218d9","transactionsRoot":"0x578602b2b7e3a3291c3eefca3a08bc13c0d194f9845a39b6f3bcf843d9fed79d","receiptsRoot":"0x035d56bac3f47246c5eed0e6642ca40dc262f9144b582f058bc23ded72aa72fa","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","difficulty":"0x0","number":"0x1","gasLimit":"0x16345785d8a0000","gasUsed":"0xa8de","timestamp":"0x3e8","extraData":"0x","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","baseFeePerGas":"0x7","withdrawalsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","blobGasUsed":"0x0","excessBlobGas":"0x0","parentBeaconBlockRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","requestsHash":"0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470","transactions":[{"type":"0x2","nonce":"0x0","to":"0x6177843db3138ae69679a54b95cf345ed759450d","gas":"0xf618","value":"0xaa87bee538000","input":"0x307831353638","maxPriorityFeePerGas":"0x11","maxFeePerGas":"0x4e","gasPrice":"0x4e","accessList":[{"address":"0x6177843db3138ae69679a54b95cf345ed759450d","storageKeys":[]}],"chainId":"0x301824","yParity":"0x0","v":"0x0","r":"0x151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65d","s":"0x64c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4","blockNumber":"0x1","blockHash":"0x94fb81ef7259ad4cef032745a2a5254babe26037f2850d320b872692f7c60178","blockTimestamp":"0x3e8","from":"0x35af8ea983a3ba94c655e19b82b932a30d6b9558","hash":"0x0b8c8f37731d9493916b06d666c3fd5dee2c3bbda06dfe866160d717e00dda91","transactionIndex":"0x0"}],"uncles":[],"withdrawals":[]}"#;
         assert_eq!(serde_json::to_string(&block).unwrap(), expected_block)
     }
 
@@ -383,7 +462,7 @@ pub(crate) mod test {
             let header: BlockHeader = serde_json::from_value(expected.clone()).unwrap();
             let hash = header.hash();
             assert_eq!(serde_json::json!(format!("{hash:#x}")), expected["hash"]);
-            let header = RpcHeader { hash, header };
+            let header = RpcHeader::new(hash, header);
             assert_eq!(serde_json::to_value(&header).unwrap(), expected);
         }
     }
@@ -571,9 +650,10 @@ pub(crate) mod test {
                         hash: H256::repeat_byte(0xff),
                         size: u64::MAX,
                         header: &header,
+                        extras: RpcHeaderExtras::default(),
                         transactions,
                         uncles,
-                        withdrawals,
+                        withdrawals: Some(withdrawals),
                     };
                     let written = serde_json::to_vec(&block).unwrap();
                     assert!(
@@ -688,10 +768,7 @@ pub(crate) mod test {
     fn blocks_and_headers_serialize_as_with_their_parts_flattened() {
         for header in headers_of_each_fork() {
             let hash = header.hash();
-            let rpc_header = RpcHeader {
-                hash,
-                header: header.clone(),
-            };
+            let rpc_header = RpcHeader::new(hash, header.clone());
             assert_eq!(
                 serde_json::to_vec(&rpc_header).unwrap(),
                 serde_json::to_vec(&FlattenedHeader {

@@ -81,6 +81,8 @@ pub struct TraceCallOverrides {
     /// The *database* is always built from the real header, so `state_root` and
     /// block-hash ancestor walks still resolve against actual chain state.
     pub effective_header: Option<BlockHeader>,
+    /// Explicit `BlockOverrides.prevRandao` value when provided by the caller.
+    pub explicit_prev_randao: Option<H256>,
 }
 
 impl TraceCallOverrides {
@@ -417,14 +419,13 @@ impl Blockchain {
             // Built from the real header even under a Block Override Set, so `state_root`
             // resolves; the synthetic header only feeds the EVM environment.
             let vm_db = StoreVmDatabase::new(self.storage.clone(), block.header.clone())?;
-            if overrides.needs_overlay(block.header.number) {
-                return Ok(self.new_overlaid_evm(
-                    vm_db,
-                    overrides.state.clone(),
-                    block.header.number,
-                )?);
-            }
-            return Ok(self.new_evm(vm_db)?);
+            let mut vm = if overrides.needs_overlay(block.header.number) {
+                self.new_overlaid_evm(vm_db, overrides.state.clone(), block.header.number)?
+            } else {
+                self.new_evm(vm_db)?
+            };
+            vm.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
+            return Ok(vm);
         }
         // Re-execution path: `txIndex` was given, or the block's post-state is not stored
         // (archive/pruned gap). Both mean rebuilding state by replaying blocks.
@@ -445,6 +446,7 @@ impl Blockchain {
         // `UNMATERIALISED_STORAGE_ROOT`), and there is no reason to put the
         // override-free `txIndex` trace through an approximation it does not need.
         if !overrides.needs_overlay(block.header.number) {
+            vm.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
             return Ok(vm);
         }
         // `get_state_transitions` diffs `current_accounts_state` against
@@ -461,7 +463,10 @@ impl Blockchain {
         // assert would pass in exactly the case it claims to catch. The comment is the
         // guard; keep it attached to this call.
         let replayed = ReplayedVmDatabase::new(base_db, vm.get_state_transitions()?);
-        Ok(self.new_overlaid_evm(replayed, overrides.state.clone(), block.header.number)?)
+        let mut overlaid =
+            self.new_overlaid_evm(replayed, overrides.state.clone(), block.header.number)?;
+        overlaid.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
+        Ok(overlaid)
     }
 
     /// Rebuild the parent state for a block given its parent hash, returning an `Evm`
@@ -764,14 +769,13 @@ impl Blockchain {
                         .get_account_state(transaction.from)?
                         .map(|account| account.nonce);
                 }
-                if overrides.needs_overlay(base_block_number) {
-                    return Ok(self.new_overlaid_evm(
-                        vm_db,
-                        overrides.state.clone(),
-                        base_block_number,
-                    )?);
-                }
-                Ok(self.new_evm(vm_db)?)
+                let mut vm = if overrides.needs_overlay(base_block_number) {
+                    self.new_overlaid_evm(vm_db, overrides.state.clone(), base_block_number)?
+                } else {
+                    self.new_evm(vm_db)?
+                };
+                vm.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
+                Ok(vm)
             }
             TraceCallState::Replayed {
                 block,
@@ -781,12 +785,19 @@ impl Blockchain {
                 let (mut vm, base_db) = self.replay_parents(parents, cancel)?;
                 vm.rerun_block_with_cancel(&block, tx_index, cancel)?;
                 if !overrides.needs_overlay(block.header.number) {
+                    vm.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
                     return Ok(vm);
                 }
                 // A complete diff of the replay only while `rerun_block_with_cancel` stays a
                 // plain transaction loop; see the same step in `build_call_trace_vm`.
                 let replayed = ReplayedVmDatabase::new(base_db, vm.get_state_transitions()?);
-                Ok(self.new_overlaid_evm(replayed, overrides.state.clone(), block.header.number)?)
+                let mut overlaid = self.new_overlaid_evm(
+                    replayed,
+                    overrides.state.clone(),
+                    block.header.number,
+                )?;
+                overlaid.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
+                Ok(overlaid)
             }
         }
     }
@@ -824,6 +835,7 @@ fn trace_block_prestate_isolated(
 ) -> Result<(Vec<(H256, PrestateResult)>, LayeredState), EvmError> {
     // The block's system calls, which run before its first transaction.
     replay.rerun_block_with_cancel(block, Some(0), cancel)?;
+    let custom_precompiles = replay.db.custom_precompiles.clone();
     let mut state = ReplayedVmDatabase::new(base_db, replay.get_state_transitions()?);
     drop(replay);
     let mut traces = Vec::with_capacity(block.body.transactions.len());
@@ -832,6 +844,7 @@ fn trace_block_prestate_isolated(
             return Err(EvmError::Custom("execution cancelled".to_string()));
         }
         let mut vm = new_evm(blockchain_type, state.clone())?;
+        vm.db.custom_precompiles.clone_from(&custom_precompiles);
         let trace =
             vm.trace_tx_prestate_with_cancel(block, index, diff_mode, include_empty, cancel)?;
         let updates = vm.get_state_transitions()?;
@@ -1374,6 +1387,7 @@ mod tests {
                 },
             )])),
             effective_header: None,
+            explicit_prev_randao: None,
         };
         for overrides in [TraceCallOverrides::default(), overrides] {
             let stored = |transaction| {

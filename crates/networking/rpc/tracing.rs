@@ -1008,22 +1008,33 @@ fn trace_call_overrides(
     if state_overrides.is_none() && block_overrides.is_none() {
         return Ok(TraceCallOverrides::default());
     }
-    let effective_header = block_overrides
-        .map(|set| set.apply_to(header.clone(), chain_config))
-        .transpose()?;
+    let explicit_prev_randao = block_overrides.and_then(|b| b.random);
+    let effective_header = match block_overrides {
+        Some(set) => {
+            let mut hdr = set.apply_to(header.clone(), chain_config)?;
+            if let Some(ext) = &blockchain.options.chain_extension {
+                ext.apply_block_overrides(&mut hdr, set.time.is_some(), set.random)
+                    .map_err(RpcErr::BadParams)?;
+            }
+            Some(hdr)
+        }
+        None => None,
+    };
     // Validated against the header the traced call will execute under, since a `time`
     // override can cross a fork boundary and change which addresses are precompiles.
     let fork_header = effective_header.as_ref().unwrap_or(header);
     let state = std::sync::Arc::new(match state_overrides {
-        Some(set) => set.into_overrides(
+        Some(set) => set.into_overrides_with_custom(
             chain_config.fork(fork_header.timestamp),
             blockchain.vm_type()?,
+            |addr| blockchain.is_custom_precompile(addr, fork_header),
         )?,
         None => Default::default(),
     });
     Ok(TraceCallOverrides {
         state,
         effective_header,
+        explicit_prev_randao,
     })
 }
 
