@@ -228,9 +228,10 @@ impl BlobsBundle {
             return Err(BlobsBundleError::MaxBlobsExceeded);
         }
 
-        // EIP-7594: a single transaction may carry at most MAX_BLOB_COUNT (6) blobs,
-        // independent of the higher per-block limit.
-        if fork >= Fork::Osaka && blob_count > MAX_BLOB_COUNT {
+        // EIP-7594 (and BSC Prague/Osaka, where `required_version == Some(0)` and
+        // `BlobTxMaxBlobs == 6`): a single transaction may carry at most MAX_BLOB_COUNT (6)
+        // blobs, independent of any higher per-block limit.
+        if (fork >= Fork::Osaka || required_version == Some(0)) && blob_count > MAX_BLOB_COUNT {
             return Err(BlobsBundleError::MaxBlobsExceeded);
         }
 

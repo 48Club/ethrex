@@ -487,19 +487,22 @@ impl CallBundleRequest {
                 header.difficulty = diff;
             }
             if fields.base_fee.is_none()
+                && chain_config.is_london_activated(header.number)
                 && let Some(next_bf) =
-                    ext.calc_next_base_fee(&parent, header.number, header.timestamp)
+                    ext.calc_next_base_fee(&parent, &chain_config, header.gas_limit)
             {
-                header.base_fee_per_gas = next_bf;
+                header.base_fee_per_gas = Some(next_bf);
             }
             let post_london = chain_config.london_block.is_none_or(|b| header.number >= b);
-            if parent.excess_blob_gas.is_some()
-                && post_london
+            if post_london
                 && chain_config.is_cancun_activated(header.timestamp)
                 && let Some(next_ebg) =
                     ext.calc_next_excess_blob_gas(&parent, header.timestamp, &chain_config)
             {
                 header.excess_blob_gas = Some(next_ebg);
+                if header.blob_gas_used.is_none() {
+                    header.blob_gas_used = Some(0);
+                }
             }
         }
         if let Some(overrides) = &self.block_overrides {
