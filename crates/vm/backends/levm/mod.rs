@@ -23563,13 +23563,7 @@ impl LEVM {
                 TxKind::Call(a) => Some(a),
                 TxKind::Create => None,
             };
-            custom.configure_environment(
-                &mut env,
-                block_header,
-                Some(tx),
-                tx_to,
-                false,
-            )?;
+            custom.configure_environment(&mut env, block_header, Some(tx), tx_to, false)?;
         }
         // The sender-is-EOA check is always skipped in eth_simulateV1; nonce
         // enforcement only applies with `validation: true`.

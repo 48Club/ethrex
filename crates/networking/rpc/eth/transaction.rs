@@ -202,25 +202,27 @@ impl CallRequest {
             None => None,
         };
         // Acquire bounded queue + execution permit BEFORE cloning or moving call inputs.
+        let evm_timeout = context.configured_evm_timeout().flatten();
+        let started = std::time::Instant::now();
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Light,
-            None,
-            "eth_call queue timeout",
+            evm_timeout,
+            "execution aborted (timeout)",
         )
         .await?;
         let (mut transaction, state_overrides_req) = take_inputs();
         let storage = context.storage.clone();
         let blockchain = Arc::clone(&context.blockchain);
         let rpc_gas_cap = context.rpc_gas_cap;
-        let evm_timeout = context.configured_evm_timeout().flatten();
         let run_call = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
             let cancel_fn = || {
                 cancelled
                     .as_ref()
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
             };
-            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
-                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> = cancelled
+                .is_some()
+                .then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             let env_header = effective_header.as_ref().unwrap_or(&header);
             let state_overrides = convert_state_overrides(
                 state_overrides_req,
@@ -268,9 +270,12 @@ impl CallRequest {
             Ok(res?.output())
         };
         if let Some(timeout) = evm_timeout {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| RpcErr::Internal("execution aborted (timeout)".to_string()))?;
             crate::eth::spawn_rpc_evm_blocking_with_timeout(
                 permit,
-                timeout,
+                remaining,
                 "execution aborted (timeout)",
                 move |cancelled| run_call(Some(cancelled)),
             )
@@ -896,16 +901,17 @@ impl TypedRpcHandler for CreateAccessListRequest {
             _ => (*context.storage.try_get_latest_block_header()?).clone(),
         };
         let chain_config = context.storage.get_chain_config();
+        let evm_timeout = context.configured_evm_timeout().flatten();
+        let started = std::time::Instant::now();
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Light,
-            None,
-            "eth_createAccessList queue timeout",
+            evm_timeout,
+            "execution aborted (timeout)",
         )
         .await?;
         let state_overrides_req = self.state_overrides.clone();
         let mut transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
-        let evm_timeout = context.configured_evm_timeout().flatten();
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
         let run_access_list = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
@@ -914,8 +920,9 @@ impl TypedRpcHandler for CreateAccessListRequest {
                     .as_ref()
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
             };
-            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
-                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> = cancelled
+                .is_some()
+                .then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             let state_overrides =
                 convert_state_overrides(state_overrides_req, &blockchain, &chain_config, &header)?;
             // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
@@ -957,9 +964,12 @@ impl TypedRpcHandler for CreateAccessListRequest {
             })
         };
         if let Some(timeout) = evm_timeout {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| RpcErr::Internal("execution aborted (timeout)".to_string()))?;
             crate::eth::spawn_rpc_evm_blocking_with_timeout(
                 permit,
-                timeout,
+                remaining,
                 "execution aborted (timeout)",
                 move |cancelled| run_access_list(Some(cancelled)),
             )
@@ -1147,16 +1157,17 @@ impl TypedRpcHandler for EstimateGasRequest {
         };
         let has_overrides = self.state_overrides.as_ref().is_some_and(|s| !s.is_empty())
             || self.block_overrides.as_ref().is_some_and(|b| !b.is_empty());
+        let evm_timeout = context.configured_evm_timeout().flatten();
+        let started = std::time::Instant::now();
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Light,
-            None,
-            "eth_estimateGas queue timeout",
+            evm_timeout,
+            "execution aborted (timeout)",
         )
         .await?;
         let state_overrides_req = self.state_overrides.clone();
         let transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
-        let evm_timeout = context.configured_evm_timeout().flatten();
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
         let run_estimate = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
@@ -1165,8 +1176,9 @@ impl TypedRpcHandler for EstimateGasRequest {
                     .as_ref()
                     .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
             };
-            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
-                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> = cancelled
+                .is_some()
+                .then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             // Converted once and reused: the balance cap reads it, and the search runs the
             // simulation up to ~64 times while `into_overrides` hashes every override code
             // blob. Follows the effective header, which it is validated against.
@@ -1193,9 +1205,12 @@ impl TypedRpcHandler for EstimateGasRequest {
             res
         };
         let gas = if let Some(timeout) = evm_timeout {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| RpcErr::Internal("execution aborted (timeout)".to_string()))?;
             crate::eth::spawn_rpc_evm_blocking_with_timeout(
                 permit,
-                timeout,
+                remaining,
                 "execution aborted (timeout)",
                 move |cancelled| run_estimate(Some(cancelled)),
             )
@@ -1619,17 +1634,12 @@ impl TypedRpcHandler for SendRawTransactionRequest {
         // BlockchainOptions::private_mempool flag controls whether the tx is
         // propagated to peers. P2P-received txs continue to use the
         // non-local methods elsewhere.
-        if let Some(ext) = &context.blockchain.options.chain_extension {
-            let tx_check = match self {
-                SendRawTransactionRequest::EIP4844(wrapped) => {
-                    Transaction::EIP4844Transaction(wrapped.tx.clone())
-                }
-                _ => self.to_transaction(),
-            };
-            ext.validate_rpc_transaction(&tx_check)
-                .map_err(RpcErr::ServerError)?;
-        }
         let hash = if let SendRawTransactionRequest::EIP4844(wrapped_blob_tx) = self {
+            if let Some(ext) = &context.blockchain.options.chain_extension {
+                let tx_check = Transaction::EIP4844Transaction(wrapped_blob_tx.tx.clone());
+                ext.validate_rpc_transaction(&tx_check)
+                    .map_err(RpcErr::ServerError)?;
+            }
             context
                 .blockchain
                 .add_local_blob_transaction_to_pool(
@@ -1638,10 +1648,12 @@ impl TypedRpcHandler for SendRawTransactionRequest {
                 )
                 .await
         } else {
-            context
-                .blockchain
-                .add_local_transaction_to_pool(self.to_transaction())
-                .await
+            let tx = self.to_transaction();
+            if let Some(ext) = &context.blockchain.options.chain_extension {
+                ext.validate_rpc_transaction(&tx)
+                    .map_err(RpcErr::ServerError)?;
+            }
+            context.blockchain.add_local_transaction_to_pool(tx).await
         }?;
         Ok(format!("{hash:#x}"))
     }

@@ -222,15 +222,15 @@ impl RpcBlock {
 
     pub fn build(
         header: BlockHeader,
-        body: BlockBody,
+        mut body: BlockBody,
         hash: H256,
         full_transactions: bool,
     ) -> Result<RpcBlock, RpcErr> {
+        body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
-        let Block { header, mut body } = block;
-        body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
+        let Block { header, body } = block;
         let body_wrapper = if full_transactions {
             BlockBodyWrapper::Full(FullBlockBody::from_body_with_timestamp(
                 body,
@@ -279,10 +279,11 @@ impl RpcBlock {
 
     pub(crate) fn serialize_hydrated_in_parallel_with_extras(
         header: BlockHeader,
-        body: BlockBody,
+        mut body: BlockBody,
         hash: H256,
         extras: RpcHeaderExtras,
     ) -> Result<Vec<u8>, RpcErr> {
+        body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
         // The block's RLP length, measured without copying it.
         let block = Block::new(header, body);
         let size = block.length();
@@ -290,7 +291,7 @@ impl RpcBlock {
         let number = header.number;
         let timestamp = header.timestamp;
         let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
-        let withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
+        let withdrawals = body.withdrawals;
         let transactions = map_in_order(body.transactions, |index, tx| {
             let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?
                 .with_block_timestamp(Some(timestamp));

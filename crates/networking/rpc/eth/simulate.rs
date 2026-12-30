@@ -142,7 +142,7 @@ impl Serialize for StreamingBlock<'_> {
             map.serialize_entry("transactions", &ListOf(hashes))?;
         }
         map.serialize_entry::<_, [H256]>("uncles", &[])?;
-        if header.withdrawals_root.is_some() || body.withdrawals.is_some() {
+        if header.withdrawals_root.is_some() {
             map.serialize_entry(
                 "withdrawals",
                 body.withdrawals.as_deref().unwrap_or_default(),
@@ -440,12 +440,15 @@ impl EthSimulateRequest {
         };
         let chain_config = context.storage.get_chain_config();
         let vm_type = context.blockchain.vm_type()?;
+        let effective_timeout = context
+            .configured_evm_timeout()
+            .unwrap_or(Some(SIMULATE_TIMEOUT));
         // Acquire bounded queue + execution permit BEFORE materializing up to 256 block specs
-        // and state overrides, sharing `SIMULATE_TIMEOUT` across queue wait + execution.
+        // and state overrides, sharing `effective_timeout` across queue wait + execution.
         let started = std::time::Instant::now();
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Heavy,
-            Some(SIMULATE_TIMEOUT),
+            effective_timeout,
             "eth_simulateV1 timeout",
         )
         .await?;
@@ -465,9 +468,6 @@ impl EthSimulateRequest {
             gas_cap: context.rpc_gas_cap,
             cancelled: None,
         };
-        let effective_timeout = context
-            .configured_evm_timeout()
-            .unwrap_or(Some(SIMULATE_TIMEOUT));
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
         let storage = context.storage.clone();
 
@@ -601,7 +601,6 @@ fn block_state_calls_to_specs(
         prev_timestamp = timestamp;
         specs.push(block_state_call_to_spec(
             entry,
-            number,
             timestamp,
             chain_config,
             vm_type,
@@ -620,7 +619,6 @@ fn block_state_calls_to_specs(
 /// header, so it honors `withdrawals`, which `apply_to` rejects.
 fn block_state_call_to_spec(
     entry: BlockStateCall,
-    number: u64,
     timestamp: u64,
     chain_config: &ChainConfig,
     vm_type: VMType,
@@ -676,11 +674,8 @@ fn block_state_call_to_spec(
 }
 
 fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
-    if let SimulationError::ServerError(msg) = error {
-        return RpcErr::ServerError(msg);
-    }
-    let message = error.to_string();
     let code = match &error {
+        SimulationError::ServerError(msg) => return RpcErr::ServerError(msg.clone()),
         SimulationError::TooManyBlocks => -38026,
         SimulationError::BlockNumberNotAscending { .. } => -38020,
         SimulationError::TimestampNotAscending { .. } => -38021,
@@ -692,7 +687,7 @@ fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
     };
     RpcErr::MethodError {
         code,
-        message,
+        message: error.to_string(),
         data: None,
     }
 }

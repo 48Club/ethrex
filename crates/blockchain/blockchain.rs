@@ -4496,6 +4496,12 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
         (None, None)
     }
 
+    /// Optional pure in-memory extra header fields `(total_difficulty, milli_timestamp)` for
+    /// WebSocket/IPC `newHeads` notifications (must not perform blocking disk I/O).
+    fn new_head_header_extras(&self, _header: &BlockHeader) -> (Option<U256>, Option<u64>) {
+        (None, None)
+    }
+
     /// Optional notification invoked whenever the canonical chain head advances (across both
     /// normal block import / fork-choice updates and P2P SnapSync / FullSync).
     fn on_canonical_head_advanced(&self, _version: u64, _head: &BlockHeader) {}

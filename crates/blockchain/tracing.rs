@@ -791,11 +791,8 @@ impl Blockchain {
                 // A complete diff of the replay only while `rerun_block_with_cancel` stays a
                 // plain transaction loop; see the same step in `build_call_trace_vm`.
                 let replayed = ReplayedVmDatabase::new(base_db, vm.get_state_transitions()?);
-                let mut overlaid = self.new_overlaid_evm(
-                    replayed,
-                    overrides.state.clone(),
-                    block.header.number,
-                )?;
+                let mut overlaid =
+                    self.new_overlaid_evm(replayed, overrides.state.clone(), block.header.number)?;
                 overlaid.set_explicit_prev_randao_override(overrides.explicit_prev_randao);
                 Ok(overlaid)
             }

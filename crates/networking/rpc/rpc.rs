@@ -3828,6 +3828,7 @@ fn is_order_sensitive(method: &str) -> bool {
             | "eth_unsubscribe"
             | "debug_setHead"
     ) || method.starts_with("admin_")
+        || method.starts_with("miner_")
         || method.starts_with("testing_")
         || method.starts_with("engine_")
 }
@@ -4937,6 +4938,17 @@ pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Resu
         return handle_rpc_modules(req, &context);
     }
     let namespace = public_namespace(req, &context)?;
+    if let Some(custom) = &context.custom_rpc_handler {
+        if let Some(res) = custom.handle_raw_sync(req, &context) {
+            let raw = res?;
+            return serde_json::from_slice(&raw).map_err(RpcErr::from);
+        }
+        if custom.may_intercept_async(&req.method)
+            && let Some(res) = custom.handle(req, &context).await
+        {
+            return res;
+        }
+    }
     map_public_namespace(namespace, req, context).await
 }
 

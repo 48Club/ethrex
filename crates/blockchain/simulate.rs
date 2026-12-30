@@ -1156,19 +1156,17 @@ impl Simulation<'_> {
             {
                 header.excess_blob_gas = Some(next_ebg);
             }
-            ext.apply_block_overrides(
-                &mut header,
-                true,
-                block.spec.overrides.prev_randao,
-            )
-            .map_err(SimulationError::InvalidParams)?;
+            ext.apply_block_overrides(&mut header, true, block.spec.overrides.prev_randao)
+                .map_err(SimulationError::InvalidParams)?;
             let sim_fork = self.chain_config.fork(header.timestamp);
             let sim_vm_type = self.blockchain.vm_type().map_err(internal)?;
             for (address, ov) in &block.spec.state_overrides {
                 if let Some(destination) = ov.move_precompile_to {
                     let active = ext
                         .is_custom_precompile(address, &header)
-                        .unwrap_or_else(|| ethrex_vm::is_precompile(address, sim_fork, sim_vm_type));
+                        .unwrap_or_else(|| {
+                            ethrex_vm::is_precompile(address, sim_fork, sim_vm_type)
+                        });
                     if !active {
                         return Err(SimulationError::ServerError(format!(
                             "account {address:#x} is not a precompile, so movePrecompileToAddress \

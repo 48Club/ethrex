@@ -155,9 +155,7 @@ pub struct SubscriptionManager {
     task_subscribers: HashMap<String, (Sender<String>, CancellationToken)>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
-    /// Backing store for resolving optional chain-extension header extras (`totalDifficulty`).
-    store: Store,
-    /// Optional downstream chain extension for extra `newHeads` fields (`milliTimestamp`, `totalDifficulty`).
+    /// Optional downstream chain extension for extra `newHeads` fields (`milliTimestamp`).
     chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
 }
 
@@ -257,7 +255,7 @@ impl SubscriptionManager {
         chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
     ) -> ActorRef<SubscriptionManager> {
         let (logs, commands) = mpsc::unbounded_channel();
-        tokio::spawn(serve_log_subscriptions(store.clone(), commands));
+        tokio::spawn(serve_log_subscriptions(store, commands));
         SubscriptionManager {
             subscribers: HashMap::new(),
             syncing_subscribers: HashMap::new(),
@@ -267,7 +265,6 @@ impl SubscriptionManager {
             log_subscribers: HashMap::new(),
             task_subscribers: HashMap::new(),
             logs,
-            store,
             chain_extension,
         }
         .spawn()
@@ -532,8 +529,7 @@ impl SubscriptionManager {
         let hash = header.hash();
         let extras = match &self.chain_extension {
             Some(ext) => {
-                let (total_difficulty, milli_timestamp) =
-                    ext.rpc_header_extras(header, hash, &self.store);
+                let (total_difficulty, milli_timestamp) = ext.new_head_header_extras(header);
                 crate::types::flat::RpcHeaderExtras {
                     total_difficulty,
                     milli_timestamp,

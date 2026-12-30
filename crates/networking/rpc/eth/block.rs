@@ -112,8 +112,7 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
             hash,
             storage,
         );
-        RpcBlock::build(header, body, hash, self.hydrated)
-            .map(|b| Some(b.with_extras(extras)))
+        RpcBlock::build(header, body, hash, self.hydrated).map(|b| Some(b.with_extras(extras)))
     }
 }
 
@@ -286,9 +285,7 @@ impl TypedRpcHandler for GetHeaderByHashRequest {
             self.block,
             storage,
         );
-        Ok(Some(
-            RpcHeader::new(self.block, header).with_extras(extras),
-        ))
+        Ok(Some(RpcHeader::new(self.block, header).with_extras(extras)))
     }
 }
 
@@ -751,10 +748,8 @@ async fn serialized_block(
             };
             let extras = header_extras_for(chain_ext.as_deref(), &header, hash, &reader);
             match reader.get_block_body_by_hash_sync(hash)? {
-                Some(body) => {
-                    serialize_block_with_extras(header, body, hash, hydrated, extras)
-                        .map(BlockRead::Built)
-                }
+                Some(body) => serialize_block_with_extras(header, body, hash, hydrated, extras)
+                    .map(BlockRead::Built),
                 None => Ok(BlockRead::MissingBody(Box::new(header))),
             }
         })
@@ -771,8 +766,7 @@ async fn serialized_block(
         let inline = body.transactions.is_empty();
         let reader = storage.clone();
         run_build(context, inline, move || {
-            let extras =
-                header_extras_for(chain_ext_fallback.as_deref(), &header, hash, &reader);
+            let extras = header_extras_for(chain_ext_fallback.as_deref(), &header, hash, &reader);
             serialize_block_with_extras(header, body, hash, hydrated, extras)
         })
         .await
