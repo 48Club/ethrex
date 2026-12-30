@@ -386,17 +386,17 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
         else {
             return Ok(None);
         };
-        let block_timestamp = context
+        let (block_timestamp, base_fee) = context
             .storage
             .get_block_header_by_hash(block_hash)?
-            .map(|h| h.timestamp);
+            .map_or((None, None), |h| (Some(h.timestamp), h.base_fee_per_gas));
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(block_hash),
             Some(self.transaction_index),
         )?
-        .with_block_timestamp(block_timestamp);
+        .with_block_context(block_timestamp, base_fee);
         Ok(Some(tx))
     }
 }
@@ -458,12 +458,12 @@ async fn serialized_transaction(
         else {
             return Ok(None);
         };
-        let block_timestamp = storage
+        let (block_timestamp, base_fee) = storage
             .get_block_header_by_hash(block_hash)?
-            .map(|h| h.timestamp);
+            .map_or((None, None), |h| (Some(h.timestamp), h.base_fee_per_gas));
         let transaction =
             RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?
-                .with_block_timestamp(block_timestamp);
+                .with_block_context(block_timestamp, base_fee);
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -554,17 +554,17 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
         else {
             return Ok(None);
         };
-        let block_timestamp = context
+        let (block_timestamp, base_fee) = context
             .storage
             .get_block_header_by_hash(self.block)?
-            .map(|h| h.timestamp);
+            .map_or((None, None), |h| (Some(h.timestamp), h.base_fee_per_gas));
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(self.block),
             Some(self.transaction_index),
         )?
-        .with_block_timestamp(block_timestamp);
+        .with_block_context(block_timestamp, base_fee);
         Ok(Some(tx))
     }
 }
@@ -654,16 +654,16 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
-            let block_timestamp = storage
+            let (block_timestamp, base_fee) = storage
                 .get_block_header_by_hash(block_hash)?
-                .map(|h| h.timestamp);
+                .map_or((None, None), |h| (Some(h.timestamp), h.base_fee_per_gas));
             RpcTransaction::build(
                 tx,
                 Some(block_number),
                 Some(block_hash),
                 Some(index as usize),
             )?
-            .with_block_timestamp(block_timestamp)
+            .with_block_context(block_timestamp, base_fee)
         } else {
             let Some(tx) = context
                 .blockchain

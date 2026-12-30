@@ -130,6 +130,7 @@ impl Serialize for StreamingBlock<'_> {
                     block_number: Some(header.number),
                     block_hash: Some(*block_hash),
                     block_timestamp: Some(header.timestamp),
+                    base_fee_per_gas: header.base_fee_per_gas,
                     from: senders.get(index).copied().unwrap_or_default(),
                     hash: tx.hash(&NativeCrypto),
                     transaction_index: Some(index as u64),
@@ -864,6 +865,7 @@ mod response_oracle {
             // out-of-band senders instead.
             let size = rpc_block_rlp_size(&simulated.block.header, &simulated.block.body);
             let block_timestamp = simulated.block.header.timestamp;
+            let base_fee_per_gas = simulated.block.header.base_fee_per_gas;
             let transactions = simulated
                 .block
                 .body
@@ -880,7 +882,7 @@ mod response_oracle {
                         simulated.senders.get(index).copied().unwrap_or_default(),
                         hash,
                     )
-                    .with_block_timestamp(Some(block_timestamp))
+                    .with_block_context(Some(block_timestamp), base_fee_per_gas)
                 })
                 .collect();
             let withdrawals = if simulated.block.header.withdrawals_root.is_some() {

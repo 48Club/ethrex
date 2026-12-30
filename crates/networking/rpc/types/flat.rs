@@ -26,6 +26,23 @@ pub struct RpcHeaderExtras {
 /// Anything else is an error.
 pub(crate) struct FlatFields<'a, M>(pub(crate) &'a mut M);
 
+/// Like [`FlatFields`], overriding `"gasPrice"` when `1` is `Some` (for mined dynamic-fee txs).
+pub(crate) struct FlatFieldsWithGasPrice<'a, M>(pub(crate) &'a mut M, pub(crate) Option<U256>);
+
+struct HexU256<'a>(&'a U256);
+
+impl fmt::Display for HexU256<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}", self.0)
+    }
+}
+
+impl Serialize for HexU256<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// Writes the fields of `header` plus any present [`RpcHeaderExtras`] into `map`.
 pub(crate) fn serialize_block_header_fields_with_extras<M: SerializeMap>(
     header: &BlockHeader,
@@ -100,6 +117,165 @@ fn not_flattened<E: Error>(what: &str) -> E {
 }
 
 impl<'a, M: SerializeMap> Serializer for FlatFields<'a, M> {
+    type Ok = ();
+    type Error = M::Error;
+    type SerializeSeq = Impossible<(), M::Error>;
+    type SerializeTuple = Impossible<(), M::Error>;
+    type SerializeTupleStruct = Impossible<(), M::Error>;
+    type SerializeTupleVariant = Impossible<(), M::Error>;
+    type SerializeMap = FlatFieldsWithGasPrice<'a, M>;
+    type SerializeStruct = FlatFieldsWithGasPrice<'a, M>;
+    type SerializeStructVariant = Impossible<(), M::Error>;
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        FlatFieldsWithGasPrice(self.0, None).serialize_struct(name, len)
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        FlatFieldsWithGasPrice(self.0, None).serialize_map(len)
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(not_flattened("a bool"))
+    }
+
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(not_flattened("a float"))
+    }
+
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(not_flattened("a float"))
+    }
+
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(not_flattened("a char"))
+    }
+
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(not_flattened("a string"))
+    }
+
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(not_flattened("bytes"))
+    }
+
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Err(not_flattened("an option"))
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> {
+        Err(not_flattened("an option"))
+    }
+
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(not_flattened("a unit"))
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(not_flattened("a unit struct"))
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(not_flattened("a sequence"))
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(not_flattened("a tuple"))
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(not_flattened("a tuple struct"))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+}
+
+impl<'a, M: SerializeMap> Serializer for FlatFieldsWithGasPrice<'a, M> {
     type Ok = ();
     type Error = M::Error;
     type SerializeSeq = Impossible<(), M::Error>;
@@ -258,7 +434,7 @@ impl<'a, M: SerializeMap> Serializer for FlatFields<'a, M> {
     }
 }
 
-impl<M: SerializeMap> SerializeStruct for FlatFields<'_, M> {
+impl<M: SerializeMap> SerializeStruct for FlatFieldsWithGasPrice<'_, M> {
     type Ok = ();
     type Error = M::Error;
 
@@ -267,6 +443,11 @@ impl<M: SerializeMap> SerializeStruct for FlatFields<'_, M> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
+        if key == "gasPrice"
+            && let Some(price) = &self.1
+        {
+            return self.0.serialize_entry(key, &HexU256(price));
+        }
         self.0.serialize_entry(key, value)
     }
 
@@ -275,7 +456,7 @@ impl<M: SerializeMap> SerializeStruct for FlatFields<'_, M> {
     }
 }
 
-impl<M: SerializeMap> SerializeMap for FlatFields<'_, M> {
+impl<M: SerializeMap> SerializeMap for FlatFieldsWithGasPrice<'_, M> {
     type Ok = ();
     type Error = M::Error;
 

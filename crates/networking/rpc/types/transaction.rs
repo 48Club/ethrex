@@ -1,9 +1,9 @@
 use crate::{
-    types::flat::{FlatFields, HexU64, HexU64Opt},
+    types::flat::{FlatFieldsWithGasPrice, HexU64, HexU64Opt},
     utils::RpcErr,
 };
 use ethrex_common::{
-    Address, H256, serde_utils,
+    Address, H256, U256, serde_utils,
     types::{
         BlockHash, BlockNumber, EIP1559Transaction, EIP2930Transaction, EIP7702Transaction,
         EnvelopeTxType, FeeTokenTransaction, FrameTransaction, LegacyTransaction,
@@ -14,8 +14,39 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, error::RLPDecodeError};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
+/// Effective `gasPrice` override for mined EIP-1559 / EIP-4844 / EIP-7702 transactions:
+/// `min(maxPriorityFeePerGas + baseFeePerGas, maxFeePerGas)` when included in a block with a base
+/// fee, or `None` for pending / non-dynamic-fee transactions.
+#[inline]
+pub(crate) fn mined_gas_price_override(
+    tx: &Transaction,
+    block_hash: Option<BlockHash>,
+    base_fee_per_gas: Option<u64>,
+) -> Option<U256> {
+    let _ = block_hash?;
+    let bf = U256::from(base_fee_per_gas?);
+    match tx {
+        Transaction::EIP1559Transaction(t) => Some(
+            t.max_priority_fee_per_gas
+                .saturating_add(bf)
+                .min(t.max_fee_per_gas),
+        ),
+        Transaction::EIP4844Transaction(t) => Some(
+            t.max_priority_fee_per_gas
+                .saturating_add(bf)
+                .min(t.max_fee_per_gas),
+        ),
+        Transaction::EIP7702Transaction(t) => Some(
+            t.max_priority_fee_per_gas
+                .saturating_add(bf)
+                .min(t.max_fee_per_gas),
+        ),
+        _ => None,
+    }
+}
+
 /// Serialized by hand, with the fields of its [`Transaction`] written inline as the
-/// transaction writes them (see [`FlatFields`]); deserialized with them flattened.
+/// transaction writes them (see [`FlatFieldsWithGasPrice`]); deserialized with them flattened.
 #[allow(unused)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +62,8 @@ pub struct RpcTransaction {
         with = "serde_utils::u64::hex_str_opt"
     )]
     block_timestamp: Option<u64>,
+    #[serde(skip)]
+    base_fee_per_gas: Option<u64>,
     from: Address,
     pub hash: H256,
     #[serde(with = "serde_utils::u64::hex_str_opt")]
@@ -39,16 +72,7 @@ pub struct RpcTransaction {
 
 impl Serialize for RpcTransaction {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RpcTransactionRef {
-            tx: &self.tx,
-            block_number: self.block_number,
-            block_hash: self.block_hash,
-            block_timestamp: self.block_timestamp,
-            from: self.from,
-            hash: self.hash,
-            transaction_index: self.transaction_index,
-        }
-        .serialize(serializer)
+        self.as_ref_with_base_fee(None).serialize(serializer)
     }
 }
 
@@ -58,6 +82,7 @@ pub(crate) struct RpcTransactionRef<'a> {
     pub(crate) block_number: Option<BlockNumber>,
     pub(crate) block_hash: Option<BlockHash>,
     pub(crate) block_timestamp: Option<u64>,
+    pub(crate) base_fee_per_gas: Option<u64>,
     pub(crate) from: Address,
     pub(crate) hash: H256,
     pub(crate) transaction_index: Option<u64>,
@@ -70,13 +95,15 @@ impl Serialize for RpcTransactionRef<'_> {
             block_number,
             block_hash,
             block_timestamp,
+            base_fee_per_gas,
             from,
             hash,
             transaction_index,
         } = self;
         // The transaction's own fields vary with its type, so the length is not given.
         let mut map = serializer.serialize_map(None)?;
-        tx.serialize(FlatFields(&mut map))?;
+        let gas_price_override = mined_gas_price_override(tx, *block_hash, *base_fee_per_gas);
+        tx.serialize(FlatFieldsWithGasPrice(&mut map, gas_price_override))?;
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
         if let Some(ts) = block_timestamp {
@@ -104,6 +131,7 @@ impl RpcTransaction {
             block_number,
             block_hash,
             block_timestamp: None,
+            base_fee_per_gas: None,
             from,
             hash,
             transaction_index,
@@ -114,6 +142,33 @@ impl RpcTransaction {
     pub fn with_block_timestamp(mut self, block_timestamp: Option<u64>) -> Self {
         self.block_timestamp = block_timestamp;
         self
+    }
+
+    /// Attach the containing block's UNIX timestamp and `baseFeePerGas` (for effective `gasPrice`).
+    pub fn with_block_context(
+        mut self,
+        block_timestamp: Option<u64>,
+        base_fee_per_gas: Option<u64>,
+    ) -> Self {
+        self.block_timestamp = block_timestamp;
+        self.base_fee_per_gas = base_fee_per_gas;
+        self
+    }
+
+    pub(crate) fn as_ref_with_base_fee(
+        &self,
+        fallback_base_fee: Option<u64>,
+    ) -> RpcTransactionRef<'_> {
+        RpcTransactionRef {
+            tx: &self.tx,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            block_timestamp: self.block_timestamp,
+            base_fee_per_gas: self.base_fee_per_gas.or(fallback_base_fee),
+            from: self.from,
+            hash: self.hash,
+            transaction_index: self.transaction_index,
+        }
     }
 
     /// Like [`RpcTransaction::build`] but with the sender provided by the
@@ -152,6 +207,7 @@ impl RpcTransaction {
             block_number,
             block_hash,
             block_timestamp: None,
+            base_fee_per_gas: None,
             from,
             hash,
             transaction_index: transaction_index.map(|n| n as u64),
