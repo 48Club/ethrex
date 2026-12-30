@@ -26,15 +26,6 @@ pub struct RpcHeaderExtras {
 /// Anything else is an error.
 pub(crate) struct FlatFields<'a, M>(pub(crate) &'a mut M);
 
-/// Writes the fields of `header` into `map`, as `BlockHeader` names, formats and skips
-/// them.
-pub(crate) fn serialize_block_header_fields<M: SerializeMap>(
-    header: &BlockHeader,
-    map: &mut M,
-) -> Result<(), M::Error> {
-    serialize_block_header_fields_with_extras(header, RpcHeaderExtras::default(), map)
-}
-
 /// Writes the fields of `header` plus any present [`RpcHeaderExtras`] into `map`.
 pub(crate) fn serialize_block_header_fields_with_extras<M: SerializeMap>(
     header: &BlockHeader,

@@ -1803,8 +1803,14 @@ mod tests {
             )
             .unwrap();
             let before = pool_dispatches();
-            let built =
-                serialize_block(block.header.clone(), block.body.clone(), hash, hydrated).unwrap();
+            let built = serialize_block_with_extras(
+                block.header.clone(),
+                block.body.clone(),
+                hash,
+                hydrated,
+                crate::types::block::RpcHeaderExtras::default(),
+            )
+            .unwrap();
             assert_eq!(built, expected, "hydrated: {hydrated}");
             assert_eq!(
                 pool_dispatches() - before,

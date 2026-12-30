@@ -175,6 +175,8 @@ pub enum SimulationError {
     InvalidTx(TxValidationError),
     #[error("{0}")]
     InvalidParams(String),
+    #[error("{0}")]
+    ServerError(String),
     /// The request needs more of a resource than the node allows one request.
     #[error("client limit exceeded: {0}")]
     ClientLimit(String),
@@ -1139,7 +1141,7 @@ impl Simulation<'_> {
                 header.difficulty = diff;
             }
             if block.spec.overrides.base_fee_per_gas.is_none()
-                && parent.base_fee_per_gas.is_some()
+                && self.chain_config.is_london_activated(header.number)
                 && self.sim_config.validate
                 && let Some(next_bf) =
                     ext.calc_next_base_fee(parent, &self.chain_config, header.gas_limit)
@@ -1160,6 +1162,27 @@ impl Simulation<'_> {
                 block.spec.overrides.prev_randao,
             )
             .map_err(SimulationError::InvalidParams)?;
+            let sim_fork = self.chain_config.fork(header.timestamp);
+            let sim_vm_type = self.blockchain.vm_type().map_err(internal)?;
+            for (address, ov) in &block.spec.state_overrides {
+                if let Some(destination) = ov.move_precompile_to {
+                    let active = ext
+                        .is_custom_precompile(address, &header)
+                        .unwrap_or_else(|| ethrex_vm::is_precompile(address, sim_fork, sim_vm_type));
+                    if !active {
+                        return Err(SimulationError::ServerError(format!(
+                            "account {address:#x} is not a precompile, so movePrecompileToAddress \
+                             cannot relocate it"
+                        )));
+                    }
+                    if block.spec.state_overrides.contains_key(&destination) {
+                        return Err(SimulationError::ServerError(format!(
+                            "account {destination:#x} is already overridden, so a precompile \
+                             cannot be moved onto it"
+                        )));
+                    }
+                }
+            }
         }
         let parent_hash_write = self.can_run_ahead(&header, &block.spec)?;
         if parent_hash_write.is_none() {

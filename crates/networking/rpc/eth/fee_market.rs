@@ -8,8 +8,8 @@ use ethrex_common::{
     constants::GAS_PER_BLOB,
     types::{
         BlockHash, BlockHeader, BlockNumber, ChainConfig, ELASTICITY_MULTIPLIER, Fork,
-        ForkBlobSchedule, Receipt, Transaction, blob_base_fee, calc_excess_blob_gas,
-        calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
+        ForkBlobSchedule, INITIAL_BASE_FEE, Receipt, Transaction, blob_base_fee,
+        calc_excess_blob_gas, calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
     },
 };
 use serde::Serialize;
@@ -455,7 +455,7 @@ fn fee_history_entry(
         hash,
         FeeHistoryBlockEntry {
             base_fee_per_gas,
-            base_fee_per_blob_gas: blob_base_fee(&header, config).unwrap_or_default(),
+            base_fee_per_blob_gas: blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?,
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
             sorted_priority_fees,
@@ -635,7 +635,7 @@ impl FeeHistoryScan {
 
             let fork = config.get_fork(header.timestamp);
 
-            let blob_base_fee = blob_base_fee(&header, &config).unwrap_or_default();
+            let blob_base_fee = blob_base_fee(&header, &config).ok_or_else(no_blob_base_fee)?;
 
             base_fee_per_gas[idx] = header.base_fee_per_gas.unwrap_or_default();
             base_fee_per_blob_gas[idx] = blob_base_fee;
@@ -700,15 +700,15 @@ fn project_next_block_base_fee_values(
     gas_ceil: u64,
     chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
 ) -> Result<(u64, U256), RpcErr> {
-    let base_fee_per_gas = if let Some(custom_bf) =
+    let next_number = header.number.saturating_add(1);
+    let base_fee_per_gas = if !config.is_london_activated(next_number) {
+        0
+    } else if let Some(custom_bf) =
         chain_extension.and_then(|ext| ext.calc_next_base_fee(header, config, gas_ceil))
     {
         custom_bf
-    } else if config
-        .london_block
-        .is_some_and(|london| header.number + 1 < london)
-    {
-        0
+    } else if config.london_block == Some(next_number) {
+        INITIAL_BASE_FEE
     } else {
         let next_gas_limit = calc_gas_limit(header.gas_limit, gas_ceil);
         calculate_base_fee_per_gas(
@@ -1168,6 +1168,7 @@ mod tests {
             end,
             &[],
             context.gas_ceil,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -1182,6 +1183,7 @@ mod tests {
                 end,
                 &percentiles,
                 context.gas_ceil,
+                None,
             )
             .unwrap()
             .is_none()
@@ -1217,6 +1219,7 @@ mod tests {
                 end,
                 &many,
                 context.gas_ceil,
+                None,
             )
             .unwrap()
             .is_none()

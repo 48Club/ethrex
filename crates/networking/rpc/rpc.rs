@@ -991,6 +991,18 @@ pub struct RpcApiContext {
     pub custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
 }
 
+impl RpcApiContext {
+    /// Returns `Some(Some(d))` when `custom_rpc_handler` configures a finite EVM timeout `d > 0`,
+    /// `Some(None)` when it explicitly disables EVM timeouts (`d == 0`), or `None` when no custom
+    /// handler overrides `ethrex-rpc` defaults.
+    pub(crate) fn configured_evm_timeout(&self) -> Option<Option<std::time::Duration>> {
+        self.custom_rpc_handler
+            .as_ref()
+            .and_then(|h| h.rpc_evm_timeout())
+            .map(|d| (!d.is_zero()).then_some(d))
+    }
+}
+
 /// Extension hook allowing downstream clients (such as `ethrex-bsc`) to intercept, enrich,
 /// or add custom JSON-RPC namespaces (`parlia_*`, `miner_*`, BSC `eth_*` extensions, etc.)
 /// before built-in dispatch.
@@ -1026,8 +1038,16 @@ pub trait CustomRpcHandler: Send + Sync {
     }
 
     /// Optional HTTP CORS origin allowlist (`--http.corsdomain`).
-    /// When `None` (or containing `"*"`), permissive CORS headers are used.
+    /// - `None` or containing `"*"`: permissive CORS headers are used.
+    /// - `Some(&[])`: deny all cross-origin requests (matching `go-bsc` empty default).
+    /// - `Some(origins)`: allow only the listed origins.
     fn cors_domains(&self) -> Option<&[String]> {
+        None
+    }
+
+    /// Optional EVM execution timeout (`--rpc.evmtimeout`) for `eth_call`, `eth_estimateGas`,
+    /// `eth_createAccessList`, and `eth_simulateV1`. `Some(Duration::ZERO)` disables timeouts.
+    fn rpc_evm_timeout(&self) -> Option<std::time::Duration> {
         None
     }
 }
@@ -1885,7 +1905,10 @@ async fn bind_api_inner(
         (Some(ws), _) => Some(ws.clone()),
         (None, Some(_)) => Some(WebSocketConfig {
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
-            subscription_manager: SubscriptionManager::spawn(storage.clone()),
+            subscription_manager: SubscriptionManager::spawn_with_extension(
+                storage.clone(),
+                blockchain.options.chain_extension.clone(),
+            ),
         }),
         (None, None) => None,
     };
@@ -4868,7 +4891,7 @@ fn build_cors_layer(domains: Option<&[String]>) -> CorsLayer {
     let Some(domains) = domains else {
         return CorsLayer::permissive();
     };
-    if domains.is_empty() || domains.iter().any(|d| d.trim() == "*") {
+    if domains.iter().any(|d| d.trim() == "*") {
         return CorsLayer::permissive();
     }
     let origins: Vec<axum::http::HeaderValue> = domains
@@ -9906,5 +9929,187 @@ mod tests {
         .await;
         assert!(balance["result"].is_string(), "{balance}");
         assert!(backend.state_snapshots_opened() > opened_before);
+    }
+
+    #[tokio::test]
+    async fn public_dispatch_gates_namespaces_before_custom_handler_and_serves_rpc_modules() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCustomHandler {
+            sync_calls: AtomicUsize,
+            async_calls: AtomicUsize,
+            ws_ns: Arc<HashSet<RpcNamespace>>,
+        }
+
+        impl CustomRpcHandler for CountingCustomHandler {
+            fn handle_raw_sync(
+                &self,
+                req: &RpcRequest,
+                _context: &RpcApiContext,
+            ) -> Option<Result<bytes::Bytes, RpcErr>> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                if req.method == "admin_nodeInfo" {
+                    return Some(Ok(bytes::Bytes::from_static(b"{\"intercepted\":true}")));
+                }
+                None
+            }
+
+            fn handle<'a>(
+                &'a self,
+                req: &'a RpcRequest,
+                _context: &'a RpcApiContext,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>,
+            > {
+                self.async_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if req.method == "parlia_getSnapshot" {
+                        Some(Ok(json!({"epoch": 200})))
+                    } else {
+                        None
+                    }
+                })
+            }
+
+            fn ws_allowed_namespaces(&self) -> Option<&Arc<HashSet<RpcNamespace>>> {
+                Some(&self.ws_ns)
+            }
+        }
+
+        let storage = crate::test_utils::setup_store().await;
+        let mut context = default_context_with_storage(storage).await;
+        context.allowed_namespaces = Arc::new(
+            [RpcNamespace::Eth, RpcNamespace::Net, RpcNamespace::Web3]
+                .into_iter()
+                .collect(),
+        );
+        let ws_ns: Arc<HashSet<RpcNamespace>> = Arc::new(
+            [RpcNamespace::Eth, RpcNamespace::Parlia]
+                .into_iter()
+                .collect(),
+        );
+        let custom = Arc::new(CountingCustomHandler {
+            sync_calls: AtomicUsize::new(0),
+            async_calls: AtomicUsize::new(0),
+            ws_ns,
+        });
+        context.custom_rpc_handler = Some(custom.clone());
+
+        // 1. Disabled namespaces (`admin_*`, `parlia_*`) must be rejected BEFORE invoking
+        //    `CustomRpcHandler::handle_raw_sync` or `CustomRpcHandler::handle`.
+        for blocked in ["admin_nodeInfo", "parlia_getSnapshot"] {
+            let req: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": blocked, "params": []}),
+            )
+            .unwrap();
+            let err = dispatch_public_request(&req, &context).await.unwrap_err();
+            let meta: RpcErrorMetadata = err.into();
+            assert_eq!(meta.code, -32601);
+        }
+        assert_eq!(custom.sync_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(custom.async_calls.load(Ordering::SeqCst), 0);
+
+        // 2. `rpc_modules` reports enabled namespaces + `"rpc": "1.0"` and rejects non-empty params.
+        let modules_req: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "rpc_modules", "params": []}),
+        )
+        .unwrap();
+        let RpcOutput::Value(modules_val) = dispatch_public_request(&modules_req, &context)
+            .await
+            .unwrap()
+        else {
+            panic!("expected RpcOutput::Value for rpc_modules");
+        };
+        assert_eq!(
+            modules_val,
+            json!({"eth": "1.0", "net": "1.0", "rpc": "1.0", "web3": "1.0"})
+        );
+        let bad_modules_req: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "rpc_modules", "params": [1]}),
+        )
+        .unwrap();
+        assert!(matches!(
+            dispatch_public_request(&bad_modules_req, &context).await,
+            Err(RpcErr::BadParams(_))
+        ));
+
+        // 3. WebSocket-specific allowlist permits `parlia_getSnapshot` while still blocking `net_version`.
+        let mut ws_ctx = context.clone();
+        ws_ctx.allowed_namespaces = Arc::clone(
+            context
+                .custom_rpc_handler
+                .as_ref()
+                .and_then(|h| h.ws_allowed_namespaces())
+                .unwrap(),
+        );
+        let parlia_req: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "parlia_getSnapshot", "params": []}),
+        )
+        .unwrap();
+        let RpcOutput::Value(parlia_val) = dispatch_public_request(&parlia_req, &ws_ctx)
+            .await
+            .unwrap()
+        else {
+            panic!("expected RpcOutput::Value for parlia_getSnapshot");
+        };
+        assert_eq!(parlia_val, json!({"epoch": 200}));
+
+        let net_req: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "net_version", "params": []}),
+        )
+        .unwrap();
+        assert!(dispatch_public_request(&net_req, &ws_ctx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn build_cors_layer_denies_empty_allowlist_and_honors_explicit_origins() {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+            routing::post,
+        };
+        use tower::ServiceExt;
+
+        async fn check_origin(domains: Option<&[String]>, origin: &str) -> Option<String> {
+            let app = Router::new()
+                .route("/", post(|| async { "ok" }))
+                .layer(build_cors_layer(domains));
+            let req = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap().to_string())
+        }
+
+        // `None` and `Some(["*"])` are permissive.
+        assert!(check_origin(None, "https://evil.example").await.is_some());
+        let star = vec!["*".to_string()];
+        assert!(
+            check_origin(Some(&star), "https://evil.example")
+                .await
+                .is_some()
+        );
+
+        // Explicit empty slice `Some(&[])` must deny all cross-origin requests!
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(check_origin(Some(&empty), "https://evil.example").await, None);
+
+        // Explicit origin list allows only matching origins.
+        let allowed = vec!["https://bscscan.com".to_string()];
+        assert_eq!(
+            check_origin(Some(&allowed), "https://bscscan.com")
+                .await
+                .as_deref(),
+            Some("https://bscscan.com")
+        );
+        assert_eq!(
+            check_origin(Some(&allowed), "https://evil.example").await,
+            None
+        );
     }
 }

@@ -519,7 +519,17 @@ impl Evm {
         header: &BlockHeader,
         execution_gas_cap: ExecutionGasCap,
     ) -> Result<ExecutionResult, EvmError> {
-        LEVM::simulate_tx_from_generic(
+        self.simulate_tx_from_generic_with_cancel(tx, header, execution_gas_cap, None)
+    }
+
+    pub fn simulate_tx_from_generic_with_cancel(
+        &mut self,
+        tx: &GenericTransaction,
+        header: &BlockHeader,
+        execution_gas_cap: ExecutionGasCap,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ExecutionResult, EvmError> {
+        LEVM::simulate_tx_from_generic_with_cancel(
             tx,
             header,
             &mut self.db,
@@ -527,6 +537,7 @@ impl Evm {
             self.crypto.as_ref(),
             self.stateless_validator.as_deref(),
             execution_gas_cap,
+            cancel_check,
         )
     }
 
@@ -555,13 +566,23 @@ impl Evm {
         tx: &GenericTransaction,
         header: &BlockHeader,
     ) -> Result<(u64, AccessList, Option<String>), EvmError> {
+        self.create_access_list_with_cancel(tx, header, None)
+    }
+
+    pub fn create_access_list_with_cancel(
+        &mut self,
+        tx: &GenericTransaction,
+        header: &BlockHeader,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(u64, AccessList, Option<String>), EvmError> {
         let result = {
-            LEVM::create_access_list(
+            LEVM::create_access_list_with_cancel(
                 tx.clone(),
                 header,
                 &mut self.db,
                 self.vm_type,
                 self.crypto.as_ref(),
+                cancel_check,
             )?
         };
 

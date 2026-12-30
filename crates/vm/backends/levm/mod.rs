@@ -23873,6 +23873,29 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         execution_gas_cap: ExecutionGasCap,
     ) -> Result<ExecutionResult, EvmError> {
+        Self::simulate_tx_from_generic_with_cancel(
+            tx,
+            block_header,
+            db,
+            vm_type,
+            crypto,
+            stateless_validator,
+            execution_gas_cap,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulate_tx_from_generic_with_cancel(
+        tx: &GenericTransaction,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        execution_gas_cap: ExecutionGasCap,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ExecutionResult, EvmError> {
         refresh_custom_precompiles_for_header(db, block_header);
         // `env_from_generic` already relaxes the admission-only validations for every
         // simulation RPC, the gas allowance included. `block_gas_limit` keeps the block's
@@ -23885,6 +23908,8 @@ impl LEVM {
 
         let converted_tx = generic_tx_to_transaction(tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, stateless_validator)?;
+        vm.cancel_check = cancel_check;
+        vm.speculative = cancel_check.is_some();
 
         vm.execute()
             .map(|value| value.into())
@@ -24361,11 +24386,22 @@ impl LEVM {
     }
 
     pub fn create_access_list(
+        tx: GenericTransaction,
+        header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+    ) -> Result<(ExecutionResult, AccessList), VMError> {
+        Self::create_access_list_with_cancel(tx, header, db, vm_type, crypto, None)
+    }
+
+    pub fn create_access_list_with_cancel(
         mut tx: GenericTransaction,
         header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         crypto: &dyn Crypto,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(ExecutionResult, AccessList), VMError> {
         refresh_custom_precompiles_for_header(db, header);
         // The result is an EIP-2930 access list, so the request is invalid on a block
@@ -24391,8 +24427,16 @@ impl LEVM {
         // of the list it was given, so the list only grows, and the answer is the list that a
         // run adds nothing to, with the gas of that run.
         for _ in 0..MAX_ACCESS_LIST_RUNS {
+            if cancel_check.is_some_and(|cancelled| cancelled()) {
+                return Err(ethrex_levm::errors::InternalError::Custom(
+                    "execution cancelled".to_string(),
+                )
+                .into());
+            }
             let converted_tx = generic_tx_to_transaction(&tx)?;
             let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+            vm.cancel_check = cancel_check;
+            vm.speculative = cancel_check.is_some();
             // What a reverted call or a failed transaction accessed is listed too, and so are
             // the coinbase and a precompile address that a state override made an ordinary
             // account.
@@ -24860,7 +24904,7 @@ pub(crate) fn env_from_generic(
         header.slot_number.map(U256::from).unwrap_or(U256::zero())
     };
 
-    Ok(Environment {
+    let mut env = Environment {
         origin: tx.from.0.into(),
         gas_limit: tx
             .gas

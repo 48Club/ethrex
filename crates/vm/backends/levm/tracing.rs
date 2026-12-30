@@ -57,6 +57,7 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(), EvmError> {
+        refresh_custom_precompiles_for_header(db, &block.header);
         Self::prepare_block(block, db, vm_type, crypto)?;
 
         // Executes transactions and stops when the index matches the stop index.

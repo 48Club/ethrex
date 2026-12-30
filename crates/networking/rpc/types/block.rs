@@ -6,16 +6,17 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 
+pub use crate::types::flat::RpcHeaderExtras;
 use crate::{
     cache::map_in_order,
-    types::flat::{HexU64, RpcHeaderExtras, serialize_block_header_fields_with_extras},
+    types::flat::{HexU64, serialize_block_header_fields_with_extras},
     utils::RpcErr,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::RawValue;
 
 /// Serialized by hand, with the header's fields written inline as the header writes them
-/// (see [`serialize_block_header_fields`]); deserialized with them flattened.
+/// (see [`serialize_block_header_fields_with_extras`]); deserialized with them flattened.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcBlock {
@@ -207,11 +208,10 @@ fn rpc_block_withdrawals(
     header: &BlockHeader,
     withdrawals: Option<Vec<Withdrawal>>,
 ) -> Option<Vec<Withdrawal>> {
-    if header.withdrawals_root.is_some() {
-        Some(withdrawals.unwrap_or_default())
-    } else {
-        withdrawals
-    }
+    header
+        .withdrawals_root
+        .is_some()
+        .then(|| withdrawals.unwrap_or_default())
 }
 
 impl RpcBlock {
@@ -263,6 +263,7 @@ impl RpcBlock {
     /// [`Self::build`] gives, with each transaction built and serialized in parallel for a
     /// large block, written once into a buffer sized for it up front and holding no spare
     /// capacity. Call from a blocking context.
+    #[cfg(test)]
     pub(crate) fn serialize_hydrated_in_parallel(
         header: BlockHeader,
         body: BlockBody,

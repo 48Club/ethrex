@@ -137,6 +137,7 @@ pub use subscription_manager::{
     NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,
     spawn_pending_transactions_feed, spawn_syncing_feed,
 };
+pub use types::block::RpcHeaderExtras;
 pub use utils::{RpcErr, RpcErrorMetadata, RpcNamespace};
 
 /// Default namespaces enabled on the public HTTP/WS RPC endpoint.

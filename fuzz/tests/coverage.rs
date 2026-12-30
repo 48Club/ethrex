@@ -311,6 +311,9 @@ mod rpc {
             | RpcNamespace::Mempool
             | RpcNamespace::Testing
             | RpcNamespace::Quote => true,
+            // Custom-handler-only namespaces dispatched by downstream clients (e.g. ethrex-bsc),
+            // intentionally omitted from the built-in router's `NAMESPACES` table below.
+            RpcNamespace::Parlia | RpcNamespace::Miner => false,
         }
     }
     const NAMESPACES: &[RpcNamespace] = &[

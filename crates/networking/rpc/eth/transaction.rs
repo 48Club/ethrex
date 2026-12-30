@@ -212,7 +212,15 @@ impl CallRequest {
         let storage = context.storage.clone();
         let blockchain = Arc::clone(&context.blockchain);
         let rpc_gas_cap = context.rpc_gas_cap;
-        crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        let evm_timeout = context.configured_evm_timeout().flatten();
+        let run_call = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
+            let cancel_fn = || {
+                cancelled
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
+                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             let env_header = effective_header.as_ref().unwrap_or(&header);
             let state_overrides = convert_state_overrides(
                 state_overrides_req,
@@ -229,7 +237,7 @@ impl CallRequest {
             ));
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
             // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
-            let result = if let Some(db) = witness_db {
+            let res = if let Some(db) = witness_db {
                 simulate_tx_with_db(
                     &transaction,
                     &header,
@@ -239,7 +247,8 @@ impl CallRequest {
                     &blockchain,
                     state_overrides.as_ref(),
                     ExecutionGasCap::Lifted,
-                )?
+                    cancel_check,
+                )
             } else {
                 simulate_tx_with_overrides(
                     &transaction,
@@ -250,11 +259,25 @@ impl CallRequest {
                     blockchain,
                     state_overrides.as_ref(),
                     ExecutionGasCap::Lifted,
-                )?
+                    cancel_check,
+                )
             };
-            Ok(result.output())
-        })
-        .await
+            if cancel_fn() {
+                return Err(RpcErr::Internal("execution aborted (timeout)".to_string()));
+            }
+            Ok(res?.output())
+        };
+        if let Some(timeout) = evm_timeout {
+            crate::eth::spawn_rpc_evm_blocking_with_timeout(
+                permit,
+                timeout,
+                "execution aborted (timeout)",
+                move |cancelled| run_call(Some(cancelled)),
+            )
+            .await
+        } else {
+            crate::eth::spawn_rpc_evm_blocking(permit, move || run_call(None)).await
+        }
     }
 
     pub(crate) async fn call_owned(
@@ -882,9 +905,17 @@ impl TypedRpcHandler for CreateAccessListRequest {
         let state_overrides_req = self.state_overrides.clone();
         let mut transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
+        let evm_timeout = context.configured_evm_timeout().flatten();
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        let run_access_list = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
+            let cancel_fn = || {
+                cancelled
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
+                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             let state_overrides =
                 convert_state_overrides(state_overrides_req, &blockchain, &chain_config, &header)?;
             // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
@@ -899,16 +930,20 @@ impl TypedRpcHandler for CreateAccessListRequest {
             // Build the Evm with optional override wrapper. createAccessList does not
             // accept a Block Override Set, so the header is always the real one.
             let inner = StoreVmDatabase::new_with_state_view(storage, header.clone())?;
-            let (gas_used, access_list, error) = match state_overrides {
+            let res = match state_overrides {
                 Some(overrides) => {
                     let mut vm = blockchain.new_overlaid_evm(inner, overrides, header.number)?;
-                    vm.create_access_list(&transaction, &header)?
+                    vm.create_access_list_with_cancel(&transaction, &header, cancel_check)
                 }
                 _ => {
                     let mut vm = blockchain.new_evm(inner)?;
-                    vm.create_access_list(&transaction, &header)?
+                    vm.create_access_list_with_cancel(&transaction, &header, cancel_check)
                 }
             };
+            if cancel_fn() {
+                return Err(RpcErr::Internal("execution aborted (timeout)".to_string()));
+            }
+            let (gas_used, access_list, error) = res?;
             Ok(AccessListResult {
                 access_list: access_list
                     .into_iter()
@@ -920,8 +955,18 @@ impl TypedRpcHandler for CreateAccessListRequest {
                 error,
                 gas_used,
             })
-        })
-        .await
+        };
+        if let Some(timeout) = evm_timeout {
+            crate::eth::spawn_rpc_evm_blocking_with_timeout(
+                permit,
+                timeout,
+                "execution aborted (timeout)",
+                move |cancelled| run_access_list(Some(cancelled)),
+            )
+            .await
+        } else {
+            crate::eth::spawn_rpc_evm_blocking(permit, move || run_access_list(None)).await
+        }
     }
 }
 
@@ -1111,9 +1156,17 @@ impl TypedRpcHandler for EstimateGasRequest {
         let state_overrides_req = self.state_overrides.clone();
         let transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
+        let evm_timeout = context.configured_evm_timeout().flatten();
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        let gas = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        let run_estimate = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
+            let cancel_fn = || {
+                cancelled
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
+                cancelled.is_some().then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             // Converted once and reused: the balance cap reads it, and the search runs the
             // simulation up to ~64 times while `into_overrides` hashes every override code
             // blob. Follows the effective header, which it is validated against.
@@ -1133,9 +1186,23 @@ impl TypedRpcHandler for EstimateGasRequest {
                 chain_config,
                 rpc_gas_cap,
             };
-            estimate.run(storage, &blockchain)
-        })
-        .await?;
+            let res = estimate.run(storage, &blockchain, cancel_check);
+            if cancel_fn() {
+                return Err(RpcErr::Internal("execution aborted (timeout)".to_string()));
+            }
+            res
+        };
+        let gas = if let Some(timeout) = evm_timeout {
+            crate::eth::spawn_rpc_evm_blocking_with_timeout(
+                permit,
+                timeout,
+                "execution aborted (timeout)",
+                move |cancelled| run_estimate(Some(cancelled)),
+            )
+            .await?
+        } else {
+            crate::eth::spawn_rpc_evm_blocking(permit, move || run_estimate(None)).await?
+        };
         Ok(format!("{gas:#x}"))
     }
 }
@@ -1156,7 +1223,12 @@ struct GasEstimate {
 
 impl GasEstimate {
     /// The lowest gas limit the transaction succeeds with, within the search's tolerance.
-    fn run(self, storage: Store, blockchain: &Blockchain) -> Result<u64, RpcErr> {
+    fn run(
+        self,
+        storage: Store,
+        blockchain: &Blockchain,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<u64, RpcErr> {
         let GasEstimate {
             transaction,
             block_header,
@@ -1178,6 +1250,7 @@ impl GasEstimate {
                 blockchain,
                 state_overrides.as_ref(),
                 ExecutionGasCap::Enforced,
+                cancel_check,
             )
         };
         // The header the transaction executes against: the synthetic one when a Block
@@ -1216,6 +1289,7 @@ impl GasEstimate {
                 blockchain,
                 None,
                 ExecutionGasCap::Enforced,
+                cancel_check,
             );
             if let Ok(ExecutionResult::Success { .. }) = plain {
                 return Ok(TRANSACTION_GAS);
@@ -1274,6 +1348,9 @@ impl GasEstimate {
         // converging exactly: the transactions that reach this point do not want their
         // true minimum returned.
         while lowest_gas_limit + 1 < highest_gas_limit {
+            if cancel_check.is_some_and(|cancelled| cancelled()) {
+                return Err(RpcErr::Internal("execution aborted (timeout)".to_string()));
+            }
             if (highest_gas_limit - lowest_gas_limit) as f64 / (highest_gas_limit as f64)
                 < ESTIMATE_ERROR_RATIO
             {
@@ -1442,6 +1519,7 @@ pub(crate) fn simulate_tx_with_overrides(
     blockchain: Arc<Blockchain>,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,
+    cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<ExecutionResult, RpcErr> {
     // Build the inner DB from the REAL header so state_root and block-hash
     // ancestor walks resolve against actual chain state. The EVM env is built
@@ -1456,6 +1534,7 @@ pub(crate) fn simulate_tx_with_overrides(
         &blockchain,
         state_overrides,
         execution_gas_cap,
+        cancel_check,
     )
 }
 
@@ -1471,6 +1550,7 @@ pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
     blockchain: &Blockchain,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,
+    cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<ExecutionResult, RpcErr> {
     let env_header = effective_header.unwrap_or(real_header);
     // The overlay is built for *either* override set, not just the state one. Its
@@ -1483,11 +1563,21 @@ pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
         let overrides = state_overrides.cloned().unwrap_or_default();
         let mut vm = blockchain.new_overlaid_evm(inner, overrides, real_header.number)?;
         vm.set_explicit_prev_randao_override(explicit_prev_randao);
-        vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
+        vm.simulate_tx_from_generic_with_cancel(
+            transaction,
+            env_header,
+            execution_gas_cap,
+            cancel_check,
+        )?
     } else {
         let mut vm = blockchain.new_evm(inner)?;
         vm.set_explicit_prev_randao_override(explicit_prev_randao);
-        vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
+        vm.simulate_tx_from_generic_with_cancel(
+            transaction,
+            env_header,
+            execution_gas_cap,
+            cancel_check,
+        )?
     };
 
     match raw_result {

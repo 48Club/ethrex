@@ -4495,6 +4495,10 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
     ) -> (Option<U256>, Option<u64>) {
         (None, None)
     }
+
+    /// Optional notification invoked whenever the canonical chain head advances (across both
+    /// normal block import / fork-choice updates and P2P SnapSync / FullSync).
+    fn on_canonical_head_advanced(&self, _version: u64, _head: &BlockHeader) {}
 }
 
 /// Configuration options for the blockchain.
@@ -5358,6 +5362,9 @@ impl Blockchain {
     /// (from `engine_forkchoiceUpdated` or sync completion), discarding out-of-order updates
     /// and driving idle-slot refill resumption and periodic checkpointing.
     pub fn notify_canonical_head_advanced(&self, version: u64, head: BlockHeader) {
+        if let Some(ext) = &self.options.chain_extension {
+            ext.on_canonical_head_advanced(version, &head);
+        }
         if let Some(handle) = self.warm_start.get() {
             handle.notify_canonical_head(version, head);
         }

@@ -465,58 +465,70 @@ impl EthSimulateRequest {
             gas_cap: context.rpc_gas_cap,
             cancelled: None,
         };
-        let remaining = SIMULATE_TIMEOUT
-            .checked_sub(started.elapsed())
-            .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
+        let effective_timeout = context
+            .configured_evm_timeout()
+            .unwrap_or(Some(SIMULATE_TIMEOUT));
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
         let storage = context.storage.clone();
+
+        let run_sim = move |cancelled: Option<Arc<std::sync::atomic::AtomicBool>>| {
+            request.cancelled = cancelled.as_ref().map(Arc::clone);
+            let simulated = blockchain
+                .simulate_v1(request)
+                .map_err(simulation_error_to_rpc)?;
+            if cancelled
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
+            }
+            let mut extras_vec = Vec::with_capacity(simulated.len());
+            if let Some(ext) = &blockchain.options.chain_extension {
+                let mut running_td = ext
+                    .rpc_header_extras(&base_header, base_hash, &storage)
+                    .0;
+                for sim_blk in &simulated {
+                    let (td, ms) =
+                        ext.simulated_header_extras(&sim_blk.block.header, running_td);
+                    running_td = td;
+                    extras_vec.push(RpcHeaderExtras {
+                        total_difficulty: td,
+                        milli_timestamp: ms,
+                    });
+                }
+            }
+            let blocks = StreamingSimulatedBlocks {
+                blocks: &simulated,
+                extras: &extras_vec,
+                full_transactions: return_full_transactions,
+            };
+            // Refused before it is written: a response takes about twice the memory of what it
+            // is written from.
+            if blocks.json_len_estimate() > MAX_BATCH_RESPONSE_BYTES {
+                return Err(simulation_error_to_rpc(SimulationError::ClientLimit(
+                    format!("response exceeds {MAX_BATCH_RESPONSE_BYTES} bytes"),
+                )));
+            }
+            finish(&blocks)
+        };
 
         // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
         // with cooperative cancellation so a timed-out simulation stops promptly instead of
         // burning CPU in the background.
-        crate::eth::spawn_rpc_evm_blocking_with_timeout(
-            permit,
-            remaining,
-            "eth_simulateV1 timeout",
-            move |cancelled| {
-                request.cancelled = Some(Arc::clone(&cancelled));
-                let simulated = blockchain
-                    .simulate_v1(request)
-                    .map_err(simulation_error_to_rpc)?;
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
-                }
-                let mut extras_vec = Vec::with_capacity(simulated.len());
-                if let Some(ext) = &blockchain.options.chain_extension {
-                    let mut running_td = ext
-                        .rpc_header_extras(&base_header, base_hash, &storage)
-                        .0;
-                    for sim_blk in &simulated {
-                        let (td, ms) =
-                            ext.simulated_header_extras(&sim_blk.block.header, running_td);
-                        running_td = td;
-                        extras_vec.push(RpcHeaderExtras {
-                            total_difficulty: td,
-                            milli_timestamp: ms,
-                        });
-                    }
-                }
-                let blocks = StreamingSimulatedBlocks {
-                    blocks: &simulated,
-                    extras: &extras_vec,
-                    full_transactions: return_full_transactions,
-                };
-                // Refused before it is written: a response takes about twice the memory of what it
-                // is written from.
-                if blocks.json_len_estimate() > MAX_BATCH_RESPONSE_BYTES {
-                    return Err(simulation_error_to_rpc(SimulationError::ClientLimit(
-                        format!("response exceeds {MAX_BATCH_RESPONSE_BYTES} bytes"),
-                    )));
-                }
-                finish(&blocks)
-            },
-        )
-        .await
+        if let Some(timeout) = effective_timeout {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
+            crate::eth::spawn_rpc_evm_blocking_with_timeout(
+                permit,
+                remaining,
+                "eth_simulateV1 timeout",
+                move |cancelled| run_sim(Some(cancelled)),
+            )
+            .await
+        } else {
+            crate::eth::spawn_rpc_evm_blocking(permit, move || run_sim(None)).await
+        }
     }
 }
 
@@ -630,17 +642,18 @@ fn block_state_call_to_spec(
     }
     let excess_blob_gas = block_overrides.resolved_excess_blob_gas(chain_config, timestamp);
     let fork = chain_config.fork(timestamp);
-    let probe_header = ethrex_common::types::BlockHeader {
-        number,
-        timestamp,
-        ..Default::default()
-    };
+    let defer_custom_precompile_check = chain_extension.is_some();
     let state_overrides = entry
         .state_overrides
         .map(|set| {
-            set.into_overrides_with_custom(fork, vm_type, |addr| {
-                chain_extension.and_then(|ext| ext.is_custom_precompile(addr, &probe_header))
-            })
+            if defer_custom_precompile_check {
+                // Destination-collision checks still run upfront, while custom precompile
+                // eligibility is verified in `ethrex_blockchain::simulate` against the fully
+                // constructed simulated `BlockHeader` (including inherited/overridden fields).
+                set.into_overrides_with_custom(fork, vm_type, |_| Some(true))
+            } else {
+                set.into_overrides(fork, vm_type)
+            }
         })
         .transpose()?
         .unwrap_or_default();
@@ -663,6 +676,9 @@ fn block_state_call_to_spec(
 }
 
 fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
+    if let SimulationError::ServerError(msg) = error {
+        return RpcErr::ServerError(msg);
+    }
     let message = error.to_string();
     let code = match &error {
         SimulationError::TooManyBlocks => -38026,
@@ -725,7 +741,7 @@ mod response_oracle {
     use super::StreamingSimulatedBlocks;
     use crate::{
         types::{
-            block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
+            block::{BlockBodyWrapper, FullBlockBody, RpcBlock, RpcHeaderExtras},
             receipt::RpcLog,
             transaction::RpcTransaction,
         },
@@ -874,7 +890,7 @@ mod response_oracle {
             let withdrawals = if simulated.block.header.withdrawals_root.is_some() {
                 Some(simulated.block.body.withdrawals.unwrap_or_default())
             } else {
-                simulated.block.body.withdrawals
+                None
             };
             RpcBlock {
                 hash: block_hash,

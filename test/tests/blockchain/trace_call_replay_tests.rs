@@ -317,6 +317,7 @@ fn overrides_setting_balance(address: Address, balance: u64) -> TraceCallOverrid
     TraceCallOverrides {
         state: std::sync::Arc::new(state),
         effective_header: None,
+        explicit_prev_randao: None,
     }
 }
 
