@@ -404,7 +404,7 @@ impl Evm {
         block_header: &BlockHeader,
     ) -> Result<(), EvmError> {
         let chain_config = self.db.store.get_chain_config()?;
-        let fork = chain_config.fork(block_header.timestamp);
+        let fork = chain_config.fork_at(block_header.number, block_header.timestamp);
 
         // EIP-8141: the expiry verifier predeploy must exist from Hegota
         // activation onward. Idempotent install for the
@@ -434,7 +434,7 @@ impl Evm {
             .db
             .store
             .get_chain_config()?
-            .fork(block_header.timestamp);
+            .fork_at(block_header.number, block_header.timestamp);
         if fork < Fork::Prague {
             return Ok(ParentHashWrite::NotDue);
         }
@@ -450,7 +450,7 @@ impl Evm {
             .db
             .store
             .get_chain_config()?
-            .fork(block_header.timestamp);
+            .fork_at(block_header.number, block_header.timestamp);
         if fork >= Fork::Prague {
             LEVM::process_block_hash_history(
                 block_header,
