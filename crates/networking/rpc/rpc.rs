@@ -4888,17 +4888,49 @@ fn engine_not_on_http(method: &str) -> RpcErr {
     }
 }
 
+fn cors_pattern_matches(pattern: &str, origin: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return origin.eq_ignore_ascii_case(pattern);
+    };
+    if origin.len() < prefix.len().saturating_add(suffix.len()) {
+        return false;
+    }
+    let suffix_start = origin.len().saturating_sub(suffix.len());
+    origin
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        && origin
+            .get(suffix_start..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+}
+
 fn build_cors_layer(domains: Option<&[String]>) -> CorsLayer {
     let Some(domains) = domains else {
         return CorsLayer::permissive();
     };
-    if domains.iter().any(|d| d.trim() == "*") {
-        return CorsLayer::permissive();
-    }
-    let origins: Vec<axum::http::HeaderValue> = domains
+    let patterns: Vec<String> = domains
         .iter()
         .map(|d| d.trim())
         .filter(|d| !d.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if patterns.iter().any(|d| d == "*") {
+        return CorsLayer::permissive();
+    }
+    if patterns.iter().any(|d| d.contains('*')) {
+        return CorsLayer::new()
+            .allow_origin(tower_http::cors::AllowOrigin::predicate(
+                move |origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts| {
+                    origin
+                        .to_str()
+                        .is_ok_and(|o| patterns.iter().any(|pat| cors_pattern_matches(pat, o)))
+                },
+            ))
+            .allow_methods(tower_http::cors::Any)
+            .allow_headers(tower_http::cors::Any);
+    }
+    let origins: Vec<axum::http::HeaderValue> = patterns
+        .iter()
         .filter_map(|d| axum::http::HeaderValue::from_str(d).ok())
         .collect();
     CorsLayer::new()

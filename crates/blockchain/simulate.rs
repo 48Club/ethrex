@@ -294,7 +294,11 @@ fn make_sim_header(
     let overrides = &sanitized.spec.overrides;
     let number = sanitized.number;
     let timestamp = sanitized.timestamp;
-    let fork = chain_config.fork(timestamp);
+    let fork = chain_config.fork_at(number, timestamp);
+    let post_london = !chain_config.london_block.is_some_and(|b| number < b);
+    let is_shanghai = post_london && chain_config.is_shanghai_activated(timestamp);
+    let is_cancun = post_london && chain_config.is_cancun_activated(timestamp);
+    let is_prague = post_london && chain_config.is_prague_activated(timestamp);
     let gas_limit = overrides.gas_limit.unwrap_or(parent.gas_limit);
 
     let base_fee_per_gas = match overrides.base_fee_per_gas {
@@ -317,7 +321,7 @@ fn make_sim_header(
         None => None,
     };
 
-    let excess_blob_gas = if chain_config.is_cancun_activated(timestamp) {
+    let excess_blob_gas = if is_cancun {
         let schedule = chain_config.get_fork_blob_schedule(timestamp);
         Some(match (overrides.excess_blob_gas, schedule) {
             (Some(excess_blob_gas), _) => excess_blob_gas,
@@ -351,21 +355,17 @@ fn make_sim_header(
         prev_randao: overrides.prev_randao.unwrap_or_default(),
         nonce: 0,
         base_fee_per_gas,
-        withdrawals_root: chain_config.is_shanghai_activated(timestamp).then(|| {
+        withdrawals_root: is_shanghai.then(|| {
             if overrides.withdrawals.is_empty() {
                 *EMPTY_TRIE_HASH
             } else {
                 compute_withdrawals_root(&overrides.withdrawals, &NativeCrypto)
             }
         }),
-        blob_gas_used: chain_config.is_cancun_activated(timestamp).then_some(0),
+        blob_gas_used: is_cancun.then_some(0),
         excess_blob_gas,
-        parent_beacon_block_root: chain_config
-            .is_cancun_activated(timestamp)
-            .then(|| overrides.beacon_root.unwrap_or_default()),
-        requests_hash: chain_config
-            .is_prague_activated(timestamp)
-            .then_some(*DEFAULT_REQUESTS_HASH),
+        parent_beacon_block_root: is_cancun.then(|| overrides.beacon_root.unwrap_or_default()),
+        requests_hash: is_prague.then_some(*DEFAULT_REQUESTS_HASH),
         slot_number: parent.slot_number.map(|slot| slot + 1),
         ..Default::default()
     })
@@ -1148,7 +1148,10 @@ impl Simulation<'_> {
             {
                 header.base_fee_per_gas = Some(next_bf);
             }
+            let london_block = self.chain_config.london_block;
+            let post_london = london_block.is_none_or(|b| header.number >= b);
             if block.spec.overrides.excess_blob_gas.is_none()
+                && post_london
                 && self.chain_config.is_cancun_activated(header.timestamp)
                 && parent.excess_blob_gas.is_some()
                 && let Some(next_ebg) =
@@ -1158,7 +1161,7 @@ impl Simulation<'_> {
             }
             ext.apply_block_overrides(&mut header, true, block.spec.overrides.prev_randao)
                 .map_err(SimulationError::InvalidParams)?;
-            let sim_fork = self.chain_config.fork(header.timestamp);
+            let sim_fork = self.chain_config.fork_at(header.number, header.timestamp);
             let sim_vm_type = self.blockchain.vm_type().map_err(internal)?;
             for (address, ov) in &block.spec.state_overrides {
                 if let Some(destination) = ov.move_precompile_to {
@@ -1444,7 +1447,7 @@ impl Simulation<'_> {
         ahead: Option<ParentHashWrite>,
     ) -> Result<BlockRun, SimulationError> {
         let mut evm = self.take_evm(spec)?;
-        let fork = self.chain_config.fork(header.timestamp);
+        let fork = self.chain_config.fork_at(header.number, header.timestamp);
         let is_cancelled = || self.cancellation.is_set();
         // Stops a call inside the interpreter too. Without a flag there is nothing to check,
         // and the interpreter runs exactly as it does without one.
@@ -1616,15 +1619,22 @@ impl Simulation<'_> {
         }
 
         // EIP-7685 request system calls (withdrawal/consolidation queues).
+        // When `skip_requests` is active (e.g. BSC Pascal+, which has no EIP-7002/7251 queue
+        // contracts), leave `make_sim_header`'s `DEFAULT_REQUESTS_HASH` (`EmptyRequestsHash`)
+        // intact on Prague+ blocks to match `go-bsc` `eth_simulateV1`.
         let skip_requests = self
             .blockchain
             .options
             .chain_extension
             .as_ref()
             .is_some_and(|ext| ext.skip_standard_requests_hash_validation());
-        if skip_requests {
-            header.requests_hash = None;
-        } else if self.is_l1 && self.chain_config.is_prague_activated(header.timestamp) {
+        let london_block = self.chain_config.london_block;
+        let post_london = london_block.is_none_or(|b| header.number >= b);
+        if !skip_requests
+            && self.is_l1
+            && post_london
+            && self.chain_config.is_prague_activated(header.timestamp)
+        {
             let requests = evm.extract_requests(&receipts, &header).map_err(internal)?;
             let encoded: Vec<_> = requests.iter().map(|request| request.encode()).collect();
             header.requests_hash = Some(compute_requests_hash(&encoded));

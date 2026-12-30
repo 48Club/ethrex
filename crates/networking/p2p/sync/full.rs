@@ -2317,6 +2317,7 @@ async fn acquire_fcu_and_check_eligibility(
     Ok(None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn publish_synced_batch(
     store: &Store,
@@ -2329,6 +2330,38 @@ async fn publish_synced_batch(
     last_block_hash: H256,
     last_block_state_root: H256,
     max_reorg_depth: Option<u64>,
+) -> Result<BatchPublishOutcome, SyncError> {
+    publish_synced_batch_with_finality(
+        store,
+        peers,
+        target,
+        first_block_number,
+        first_block_parent_hash,
+        numbers_and_hashes,
+        last_block_number,
+        last_block_hash,
+        last_block_state_root,
+        max_reorg_depth,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_synced_batch_with_finality(
+    store: &Store,
+    peers: Option<&mut PeerHandler>,
+    target: &SyncTargetGuard,
+    first_block_number: u64,
+    first_block_parent_hash: H256,
+    numbers_and_hashes: Vec<(u64, H256)>,
+    last_block_number: u64,
+    last_block_hash: H256,
+    last_block_state_root: H256,
+    max_reorg_depth: Option<u64>,
+    safe_block_number: Option<u64>,
+    finalized_block_number: Option<u64>,
 ) -> Result<BatchPublishOutcome, SyncError> {
     let Some((fcu_guard, eligibility)) = acquire_fcu_and_check_eligibility(
         store,
@@ -2395,8 +2428,8 @@ async fn publish_synced_batch(
             numbers_and_hashes,
             last_block_number,
             last_block_hash,
-            None,
-            None,
+            safe_block_number,
+            finalized_block_number,
         )
         .await?;
     Ok(BatchPublishOutcome::Published)
@@ -2883,7 +2916,18 @@ async fn add_blocks_in_batch(
             }
         }
 
-        let publish_res = publish_synced_batch(
+        let (sync_safe, sync_finalized) = blockchain
+            .options
+            .chain_extension
+            .as_ref()
+            .map_or((None, None), |ext| {
+                ext.sync_safe_and_finalized_numbers(
+                    chunk_last_hash,
+                    &chunk_numbers_and_hashes,
+                    &store,
+                )
+            });
+        let publish_res = publish_synced_batch_with_finality(
             &store,
             Some(peers),
             &batch_target,
@@ -2894,6 +2938,8 @@ async fn add_blocks_in_batch(
             chunk_last_hash,
             chunk_last_state_root,
             blockchain.options.max_reorg_depth,
+            sync_safe,
+            sync_finalized,
         )
         .await;
         match publish_res {

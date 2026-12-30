@@ -22,12 +22,10 @@ use ethrex_vm::backends::VMType;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, value::RawValue};
 
-use ethrex_rlp::encode::RLPEncode;
-
 use crate::{
     rpc::{MAX_BATCH_RESPONSE_BYTES, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block::{BLOCK_FIXED_JSON_LEN_BOUND, WITHDRAWAL_JSON_LEN_BOUND},
+        block::{BLOCK_FIXED_JSON_LEN_BOUND, WITHDRAWAL_JSON_LEN_BOUND, rpc_block_rlp_size},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
         flat::{
@@ -120,7 +118,7 @@ impl Serialize for StreamingBlock<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("hash", block_hash)?;
         // The block's RLP length, measured without copying it.
-        map.serialize_entry("size", &HexU64(block.length() as u64))?;
+        map.serialize_entry("size", &HexU64(rpc_block_rlp_size(header, body)))?;
         serialize_block_header_fields_with_extras(header, self.extras, &mut map)?;
         if self.full_transactions {
             // The signatures of simulated transactions are zeroed, so their senders come from
@@ -484,12 +482,9 @@ impl EthSimulateRequest {
             }
             let mut extras_vec = Vec::with_capacity(simulated.len());
             if let Some(ext) = &blockchain.options.chain_extension {
-                let mut running_td = ext
-                    .rpc_header_extras(&base_header, base_hash, &storage)
-                    .0;
+                let mut running_td = ext.rpc_header_extras(&base_header, base_hash, &storage).0;
                 for sim_blk in &simulated {
-                    let (td, ms) =
-                        ext.simulated_header_extras(&sim_blk.block.header, running_td);
+                    let (td, ms) = ext.simulated_header_extras(&sim_blk.block.header, running_td);
                     running_td = td;
                     extras_vec.push(RpcHeaderExtras {
                         total_difficulty: td,
@@ -736,7 +731,9 @@ mod response_oracle {
     use super::StreamingSimulatedBlocks;
     use crate::{
         types::{
-            block::{BlockBodyWrapper, FullBlockBody, RpcBlock, RpcHeaderExtras},
+            block::{
+                BlockBodyWrapper, FullBlockBody, RpcBlock, RpcHeaderExtras, rpc_block_rlp_size,
+            },
             receipt::RpcLog,
             transaction::RpcTransaction,
         },
@@ -746,7 +743,6 @@ mod response_oracle {
     use ethrex_blockchain::simulate::{SimulatedBlock, SimulatedCallError};
     use ethrex_common::{H256, serde_utils};
     use ethrex_crypto::NativeCrypto;
-    use ethrex_rlp::encode::RLPEncode;
     use serde::Serialize;
 
     /// `blocks` serialized the way the oracle does.
@@ -754,7 +750,11 @@ mod response_oracle {
         let built = blocks
             .blocks
             .iter()
-            .map(|block| build_simulated_block(block.clone(), blocks.full_transactions))
+            .enumerate()
+            .map(|(i, block)| {
+                let extras = blocks.extras.get(i).copied().unwrap_or_default();
+                build_simulated_block(block.clone(), blocks.full_transactions, extras)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(serde_json::to_string(&built)?)
     }
@@ -796,6 +796,7 @@ mod response_oracle {
     pub(super) fn build_simulated_block(
         simulated: SimulatedBlock,
         return_full_transactions: bool,
+        extras: RpcHeaderExtras,
     ) -> Result<RpcSimulatedBlock, RpcErr> {
         let block_hash = simulated.block.header.hash();
         let block_number = simulated.block.header.number;
@@ -861,7 +862,7 @@ mod response_oracle {
             // RpcBlock::build recovers senders from signatures, which are zeroed
             // in simulated transactions — build the full body from the engine's
             // out-of-band senders instead.
-            let size = simulated.block.length() as u64;
+            let size = rpc_block_rlp_size(&simulated.block.header, &simulated.block.body);
             let block_timestamp = simulated.block.header.timestamp;
             let transactions = simulated
                 .block
@@ -891,7 +892,7 @@ mod response_oracle {
                 hash: block_hash,
                 size,
                 header: simulated.block.header,
-                extras: RpcHeaderExtras::default(),
+                extras,
                 body: BlockBodyWrapper::Full(FullBlockBody {
                     transactions,
                     uncles: Vec::new(),
@@ -905,6 +906,7 @@ mod response_oracle {
                 block_hash,
                 false,
             )?
+            .with_extras(extras)
         };
         Ok(RpcSimulatedBlock { block, calls })
     }

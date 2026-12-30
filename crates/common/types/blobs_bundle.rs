@@ -158,7 +158,17 @@ impl BlobsBundle {
         tx: &super::EIP4844Transaction,
         fork: super::Fork,
     ) -> Result<(), BlobsBundleError> {
-        self.validate_cheap(tx, fork)?;
+        self.validate_with_version(tx, fork, None)
+    }
+
+    #[cfg(feature = "c-kzg")]
+    pub fn validate_with_version(
+        &self,
+        tx: &super::EIP4844Transaction,
+        fork: super::Fork,
+        required_version: Option<u8>,
+    ) -> Result<(), BlobsBundleError> {
+        self.validate_cheap_with_version(tx, fork, required_version)?;
         self.verify_kzg_proofs()
     }
 
@@ -199,6 +209,16 @@ impl BlobsBundle {
         tx: &super::EIP4844Transaction,
         fork: super::Fork,
     ) -> Result<(), BlobsBundleError> {
+        self.validate_cheap_with_version(tx, fork, None)
+    }
+
+    #[cfg(feature = "c-kzg")]
+    pub fn validate_cheap_with_version(
+        &self,
+        tx: &super::EIP4844Transaction,
+        fork: super::Fork,
+        required_version: Option<u8>,
+    ) -> Result<(), BlobsBundleError> {
         use super::CELLS_PER_EXT_BLOB;
 
         let max_blobs = max_blobs_per_block(fork);
@@ -223,15 +243,17 @@ impl BlobsBundle {
         // both formats are cryptographically verifiable at any fork.
         //
         // Acceptance criteria:
+        //   - ChainExtension override (`Some(v)`): enforce `self.version == v` (e.g. BSC uses
+        //     Osaka EVM opcodes without EIP-7594 PeerDAS v1 cell proofs).
         //   - pre-Osaka: accept BOTH v0 and v1. Peers are migrating to cell proofs at
         //     different times (e.g. post go-ethereum#35191 geth sends v1 even pre-Osaka,
         //     while older peers still send v0), so rejecting either would needlessly
         //     disconnect otherwise-valid peers.
         //   - Osaka+: only v1 (cell proofs) is valid.
-        let version_ok = if fork >= Fork::Osaka {
-            self.version == 1
-        } else {
-            self.version <= 1
+        let version_ok = match required_version {
+            Some(v) => self.version == v,
+            None if fork >= Fork::Osaka => self.version == 1,
+            None => self.version <= 1,
         };
         if !version_ok {
             return Err(BlobsBundleError::InvalidBlobVersionForFork);

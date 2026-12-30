@@ -1025,7 +1025,7 @@ fn trace_call_overrides(
     let fork_header = effective_header.as_ref().unwrap_or(header);
     let state = std::sync::Arc::new(match state_overrides {
         Some(set) => set.into_overrides_with_custom(
-            chain_config.fork(fork_header.timestamp),
+            chain_config.fork_at(fork_header.number, fork_header.timestamp),
             blockchain.vm_type()?,
             |addr| blockchain.is_custom_precompile(addr, fork_header),
         )?,
@@ -1204,7 +1204,7 @@ impl RawRpcHandler for TraceCallRequest {
                 transaction.gas = Some(simulation_gas_limit(
                     transaction.gas,
                     env_header,
-                    chain_config.fork(env_header.timestamp),
+                    chain_config.fork_at(env_header.number, env_header.timestamp),
                     rpc_gas_cap,
                 ));
                 let json = match tracer {
@@ -1362,7 +1362,7 @@ impl RpcHandler for TraceCallRequest {
             let fork = context
                 .storage
                 .get_chain_config()
-                .fork(env_header.timestamp);
+                .fork_at(env_header.number, env_header.timestamp);
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 env_header,

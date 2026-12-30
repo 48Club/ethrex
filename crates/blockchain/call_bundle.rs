@@ -91,7 +91,7 @@ pub fn call_bundle_next_header(
             Some(schedule) => Some(calc_excess_blob_gas(
                 parent,
                 schedule,
-                chain_config.fork(header.timestamp),
+                chain_config.fork_at(header.number, header.timestamp),
             )?),
             None => Some(0),
         };
@@ -181,6 +181,8 @@ pub struct CallBundleOptions {
     /// The state block's state, already pinned; a view of any other state is refused.
     /// Without one it is pinned when the bundle starts.
     pub state_view: Option<Arc<StateView>>,
+    /// Explicit `blockOverrides.prevRandao` override when provided by the caller.
+    pub explicit_prev_randao: Option<H256>,
 }
 
 impl std::fmt::Debug for CallBundleOptions {
@@ -193,6 +195,7 @@ impl std::fmt::Debug for CallBundleOptions {
                 "state_view",
                 &self.state_view.as_ref().map(|view| view.state_root()),
             )
+            .field("explicit_prev_randao", &self.explicit_prev_randao)
             .finish()
     }
 }
@@ -279,7 +282,7 @@ impl Blockchain {
         // as it is for `eth_call` and `eth_simulateV1`. A bare `StoreVmDatabase` would
         // instead fail the request on a canonical block number that is not mined yet.
         let base_block_number = parent.number.saturating_add(1);
-        let evm = match options.replay {
+        let mut evm = match options.replay {
             None => {
                 let mut evm = self
                     .new_overlaid_evm(store_db, overrides, base_block_number)
@@ -315,6 +318,7 @@ impl Blockchain {
                     .map_err(internal)?
             }
         };
+        evm.set_explicit_prev_randao_override(options.explicit_prev_randao);
         self.execute_bundle(evm, parent, header, txs, cancel_check)
     }
 

@@ -234,7 +234,7 @@ impl CallRequest {
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 env_header,
-                chain_config.fork(env_header.timestamp),
+                chain_config.fork_at(env_header.number, env_header.timestamp),
                 rpc_gas_cap,
             ));
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
@@ -931,7 +931,7 @@ impl TypedRpcHandler for CreateAccessListRequest {
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 &header,
-                chain_config.fork(header.timestamp),
+                chain_config.fork_at(header.number, header.timestamp),
                 rpc_gas_cap,
             ));
             // Build the Evm with optional override wrapper. createAccessList does not
@@ -1271,7 +1271,7 @@ impl GasEstimate {
         // The header the transaction executes against: the synthetic one when a Block
         // Override Set was given, the real one otherwise.
         let env_header = effective_header.as_ref().unwrap_or(&block_header);
-        let current_fork = chain_config.fork(env_header.timestamp);
+        let current_fork = chain_config.fork_at(env_header.number, env_header.timestamp);
 
         // Account reads come from the real block's state, which `db` reads.
         let account = |address: Address| {
@@ -1419,7 +1419,7 @@ fn convert_state_overrides(
     let Some(set) = set.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let fork = chain_config.fork(effective_header.timestamp);
+    let fork = chain_config.fork_at(effective_header.number, effective_header.timestamp);
     Ok(Some(Arc::new(set.into_overrides_with_custom(
         fork,
         blockchain.vm_type()?,

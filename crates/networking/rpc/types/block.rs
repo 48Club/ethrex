@@ -214,6 +214,20 @@ fn rpc_block_withdrawals(
         .then(|| withdrawals.unwrap_or_default())
 }
 
+/// Computes the RLP byte length of `(header, body)` with `withdrawals` normalized to match
+/// `header.withdrawals_root.is_some()`, without cloning or reallocating `body`.
+#[inline]
+pub(crate) fn rpc_block_rlp_size(header: &BlockHeader, body: &BlockBody) -> u64 {
+    let mut payload_len = header.length() + body.transactions.length() + body.ommers.length();
+    if header.withdrawals_root.is_some() {
+        payload_len += match &body.withdrawals {
+            Some(withdrawals) => withdrawals.length(),
+            None => ethrex_rlp::encode::list_length(0),
+        };
+    }
+    ethrex_rlp::encode::list_length(payload_len) as u64
+}
+
 impl RpcBlock {
     pub fn with_extras(mut self, extras: RpcHeaderExtras) -> Self {
         self.extras = extras;
@@ -227,10 +241,7 @@ impl RpcBlock {
         full_transactions: bool,
     ) -> Result<RpcBlock, RpcErr> {
         body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
-        // The block's RLP length, measured without copying it.
-        let block = Block::new(header, body);
-        let size = block.length();
-        let Block { header, body } = block;
+        let size = rpc_block_rlp_size(&header, &body);
         let body_wrapper = if full_transactions {
             BlockBodyWrapper::Full(FullBlockBody::from_body_with_timestamp(
                 body,
@@ -252,7 +263,7 @@ impl RpcBlock {
 
         Ok(RpcBlock {
             hash,
-            size: size as u64,
+            size,
             header,
             extras: RpcHeaderExtras::default(),
             body: body_wrapper,
@@ -284,10 +295,7 @@ impl RpcBlock {
         extras: RpcHeaderExtras,
     ) -> Result<Vec<u8>, RpcErr> {
         body.withdrawals = rpc_block_withdrawals(&header, body.withdrawals);
-        // The block's RLP length, measured without copying it.
-        let block = Block::new(header, body);
-        let size = block.length();
-        let Block { header, body } = block;
+        let size = rpc_block_rlp_size(&header, &body);
         let number = header.number;
         let timestamp = header.timestamp;
         let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
@@ -300,7 +308,7 @@ impl RpcBlock {
         })?;
         let block = HydratedBlockJson {
             hash,
-            size: size as u64,
+            size,
             header: &header,
             extras,
             transactions: &transactions,

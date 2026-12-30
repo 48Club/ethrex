@@ -4502,6 +4502,24 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
         (None, None)
     }
 
+    /// Optional override for the required EIP-4844 `BlobsBundle` sidecar wrapper version at
+    /// `fork` (e.g. `Some(0)` on BSC, which activates Osaka EVM opcodes without EIP-7594
+    /// PeerDAS v1 cell proofs).
+    fn required_blob_sidecar_version(&self, _fork: Fork) -> Option<u8> {
+        None
+    }
+
+    /// Optional `(safe_block_number, finalized_block_number)` resolved when `SyncManager`
+    /// publishes a synced batch or snap pivot on a beacon-less chain (e.g. BSC Parlia).
+    fn sync_safe_and_finalized_numbers(
+        &self,
+        _head_hash: BlockHash,
+        _pending_canonical: &[(BlockNumber, BlockHash)],
+        _store: &Store,
+    ) -> (Option<BlockNumber>, Option<BlockNumber>) {
+        (None, None)
+    }
+
     /// Optional notification invoked whenever the canonical chain head advances (across both
     /// normal block import / fork-choice updates and P2P SnapSync / FullSync).
     fn on_canonical_head_advanced(&self, _version: u64, _head: &BlockHeader) {}
@@ -11527,13 +11545,23 @@ impl Blockchain {
         // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
         // burst of blob txs cannot saturate all CPU cores.
         let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
+            let required_blob_version = self.required_blob_sidecar_version(fork);
             // eth/72 elided bundles carry commitments + cell proofs but no blobs;
             // full KZG verification is deferred until cells are fetched via GetCells.
             if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
+                if required_blob_version.is_some_and(|v| v != 1) {
+                    return Err(
+                        ethrex_common::types::BlobsBundleError::InvalidBlobVersionForFork.into(),
+                    );
+                }
                 blobs_bundle.validate_elided(transaction, fork)?;
                 blobs_bundle
             } else {
-                blobs_bundle.validate_cheap(transaction, fork)?;
+                blobs_bundle.validate_cheap_with_version(
+                    transaction,
+                    fork,
+                    required_blob_version,
+                )?;
                 kzg_verify_limiter()
                     .run_blocking(move || {
                         blobs_bundle.verify_kzg_proofs()?;
@@ -12417,7 +12445,7 @@ impl Blockchain {
         // field-based gate diverges from execution in whichever direction the gate
         // points, over-rejecting transactions execution accepts or admitting ones it
         // rejects.
-        let fork = config.fork(header.timestamp);
+        let fork = config.fork_at(header.number, header.timestamp);
 
         // EIP-8141 fork gating: reject frame transactions before Hegota activates.
         // Prevents FrameTransaction (type 0x06) from entering the mempool or being
@@ -13117,7 +13145,7 @@ impl Blockchain {
         Ok(evm)
     }
 
-    /// Get the current fork of the chain, based on the latest block's timestamp
+    /// Get the current fork of the chain, based on the latest block's number and timestamp.
     pub fn current_fork(&self) -> Result<Fork, StoreError> {
         let chain_config = self.storage.get_chain_config();
         let latest_block_number = self.storage.get_latest_block_number()?;
@@ -13125,7 +13153,15 @@ impl Blockchain {
             .storage
             .get_block_header(latest_block_number)?
             .ok_or(StoreError::Custom("Latest block not in DB".to_string()))?;
-        Ok(chain_config.fork(latest_block.timestamp))
+        Ok(chain_config.fork_at(latest_block.number, latest_block.timestamp))
+    }
+
+    /// Returns any chain-specific override for the EIP-4844 `BlobsBundle` sidecar version.
+    pub fn required_blob_sidecar_version(&self, fork: Fork) -> Option<u8> {
+        self.options
+            .chain_extension
+            .as_ref()
+            .and_then(|ext| ext.required_blob_sidecar_version(fork))
     }
 }
 

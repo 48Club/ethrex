@@ -7274,6 +7274,10 @@ async fn finish_snap_sync_inner(
             cb
         });
 
+    let chain_ext = block_sync_state
+        .publication_cleanup
+        .as_ref()
+        .and_then(|(_, _, bc)| bc.options.chain_extension.as_deref());
     let Some(published_anchor_height) = publish_snap_pivot_if_current_with_callback(
         store,
         Some(peers),
@@ -7285,6 +7289,7 @@ async fn finish_snap_sync_inner(
         block_sync_state.verified_tip,
         block_sync_state.verified_base_parent,
         max_reorg_depth,
+        chain_ext,
         on_commit_finished,
     )
     .await?
@@ -7750,6 +7755,7 @@ async fn publish_snap_pivot_if_current(
         prefix_base_parent,
         max_reorg_depth,
         None,
+        None,
     )
     .await?
     .is_some())
@@ -7767,6 +7773,7 @@ async fn publish_snap_pivot_if_current_with_callback(
     prefix_tip: Option<(u64, H256)>,
     prefix_base_parent: Option<(u64, H256)>,
     max_reorg_depth: Option<u64>,
+    chain_extension: Option<&dyn ethrex_blockchain::ChainExtension>,
     on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
 ) -> Result<Option<u64>, SyncError> {
     // 1. Validate / rehydrate the contiguous parent-linked header chain OUTSIDE `Store::lock_fcu`
@@ -7892,6 +7899,9 @@ async fn publish_snap_pivot_if_current_with_callback(
     // `forkchoice_update_from_snap_locked_with_callback` commit (which deletes the marker
     // together with publishing the canonical pivot), shallow FCU will never canonicalize the
     // unexecuted pivot without execution.
+    let (snap_safe, snap_finalized) = chain_extension.map_or((None, None), |ext| {
+        ext.sync_safe_and_finalized_numbers(pivot_header.hash(), &verified_chain, store)
+    });
     store.stash_accepted_block(block).await?;
     store
         .forkchoice_update_from_snap_locked_with_callback(
@@ -7899,8 +7909,8 @@ async fn publish_snap_pivot_if_current_with_callback(
             verified_chain,
             pivot_header.number,
             pivot_header.hash(),
-            None,
-            None,
+            snap_safe,
+            snap_finalized,
             on_commit_finished,
         )
         .await?;

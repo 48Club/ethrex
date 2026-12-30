@@ -479,8 +479,35 @@ impl CallBundleRequest {
             call_bundle_next_header(&parent, &env, &chain_config).ok_or_else(|| {
                 RpcErr::Internal("the state block has no valid excess blob gas".to_owned())
             })?;
+        let explicit_prev_randao = self.block_overrides.as_ref().and_then(|b| b.random);
+        if let Some(ext) = &context.blockchain.options.chain_extension {
+            if fields.difficulty.is_none()
+                && let Some(diff) = ext.default_simulated_difficulty(&parent)
+            {
+                header.difficulty = diff;
+            }
+            if fields.base_fee.is_none()
+                && let Some(next_bf) =
+                    ext.calc_next_base_fee(&parent, header.number, header.timestamp)
+            {
+                header.base_fee_per_gas = next_bf;
+            }
+            let post_london = chain_config.london_block.is_none_or(|b| header.number >= b);
+            if parent.excess_blob_gas.is_some()
+                && post_london
+                && chain_config.is_cancun_activated(header.timestamp)
+                && let Some(next_ebg) =
+                    ext.calc_next_excess_blob_gas(&parent, header.timestamp, &chain_config)
+            {
+                header.excess_blob_gas = Some(next_ebg);
+            }
+        }
         if let Some(overrides) = &self.block_overrides {
             apply_header_overrides(overrides, &mut header, &chain_config);
+        }
+        if let Some(ext) = &context.blockchain.options.chain_extension {
+            ext.apply_block_overrides(&mut header, true, explicit_prev_randao)
+                .map_err(RpcErr::InvalidParams)?;
         }
         // The execution slot comes before the replayed block is read and the raw bundle
         // transactions are cloned, so requests waiting for one hold neither in memory.
@@ -520,11 +547,14 @@ impl CallBundleRequest {
                     })
                     .transpose()?;
                 let decoded = decode_bundle_txs(&raw_txs)?;
-                validate_blobs(&decoded, &header, &chain_config)?;
+                let bundle_fork = chain_config.fork_at(header.number, header.timestamp);
+                let req_blob_ver = blockchain.required_blob_sidecar_version(bundle_fork);
+                validate_blobs(&decoded, &header, &chain_config, req_blob_ver)?;
                 let state_overrides = match state_overrides.filter(|set| !set.is_empty()) {
-                    Some(set) => Some(Arc::new(set.into_overrides(
-                        chain_config.fork(header.timestamp),
+                    Some(set) => Some(Arc::new(set.into_overrides_with_custom(
+                        bundle_fork,
                         blockchain.vm_type()?,
+                        |addr| blockchain.is_custom_precompile(addr, &header),
                     )?)),
                     None => None,
                 };
@@ -542,6 +572,7 @@ impl CallBundleRequest {
                             replay,
                             cancelled: Some(cancelled),
                             state_view: Some(state_view),
+                            explicit_prev_randao,
                         },
                     )
                     .map_err(call_bundle_error_to_rpc)
@@ -761,6 +792,7 @@ fn validate_blobs(
     txs: &[BundleTx],
     header: &BlockHeader,
     chain_config: &ChainConfig,
+    required_blob_version: Option<u8>,
 ) -> Result<(), RpcErr> {
     let blob_gas_used: u64 = txs
         .iter()
@@ -779,12 +811,12 @@ fn validate_blobs(
             "blob gas usage exceeds the limit of {max_blob_gas} gas per block."
         )));
     }
-    let fork = chain_config.fork(header.timestamp);
+    let fork = chain_config.fork_at(header.number, header.timestamp);
     for bundle_tx in txs {
         if let (Transaction::EIP4844Transaction(blob_tx), Some(blobs_bundle)) =
             (&bundle_tx.tx, &bundle_tx.blobs_bundle)
         {
-            validate_sidecar(blob_tx, blobs_bundle, fork)?;
+            validate_sidecar(blob_tx, blobs_bundle, fork, required_blob_version)?;
         }
     }
     Ok(())
@@ -795,9 +827,10 @@ fn validate_sidecar(
     tx: &ethrex_common::types::EIP4844Transaction,
     blobs_bundle: &BlobsBundle,
     fork: ethrex_common::types::Fork,
+    required_blob_version: Option<u8>,
 ) -> Result<(), RpcErr> {
     blobs_bundle
-        .validate(tx, fork)
+        .validate_with_version(tx, fork, required_blob_version)
         .map_err(|error| RpcErr::InvalidParams(error.to_string()))
 }
 
@@ -806,6 +839,7 @@ fn validate_sidecar(
     _tx: &ethrex_common::types::EIP4844Transaction,
     _blobs_bundle: &BlobsBundle,
     _fork: ethrex_common::types::Fork,
+    _required_blob_version: Option<u8>,
 ) -> Result<(), RpcErr> {
     Err(RpcErr::InvalidParams(
         "blob transactions need KZG support, which this build lacks".to_string(),

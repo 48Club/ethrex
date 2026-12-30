@@ -516,6 +516,18 @@ impl PooledTransactions {
         requested: &NewPooledTransactionHashes,
         fork: Fork,
     ) -> Result<HashMap<H256, usize>, MempoolError> {
+        self.validate_requested_with_version(requested, fork, None)
+    }
+
+    /// Like [`Self::validate_requested`], with an optional chain-specific blob sidecar wrapper
+    /// version override (`Some(0)` on BSC even when `fork >= Fork::Osaka`).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    pub fn validate_requested_with_version(
+        &self,
+        requested: &NewPooledTransactionHashes,
+        fork: Fork,
+        required_blob_version: Option<u8>,
+    ) -> Result<HashMap<H256, usize>, MempoolError> {
         // A well-formed response contains each requested tx at most once. Track seen hashes so
         // a peer can't send duplicates (or more txs than requested) — each would otherwise pass
         // the per-tx checks below, letting a response balloon to the frame cap regardless of
@@ -529,7 +541,8 @@ impl PooledTransactions {
                 return Err(MempoolError::DuplicatePooledTx);
             }
             if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx {
-                itx.blobs_bundle.validate_cheap(&itx.tx, fork)?;
+                itx.blobs_bundle
+                    .validate_cheap_with_version(&itx.tx, fork, required_blob_version)?;
             }
             let Some(pos) = requested
                 .transaction_hashes

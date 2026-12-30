@@ -3000,7 +3000,9 @@ async fn handle_incoming_message(
                 let mut delivered = None;
                 if let Some((announced, requested_hashes, _)) = &removed_request {
                     let fork = state.blockchain.current_fork()?;
-                    let sizes = match msg.validate_requested(announced, fork) {
+                    let req_ver = state.blockchain.required_blob_sidecar_version(fork);
+                    let validated = msg.validate_requested_with_version(announced, fork, req_ver);
+                    let sizes = match validated {
                         Ok(sizes) => sizes,
                         Err(error) => {
                             debug!(
