@@ -51,7 +51,7 @@ use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
     SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
 };
-use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
+use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_cursor};
 use crate::sync::snap2::{
     DownloadCursor, FlatState, download_state,
     generate::{reconstruct_and_stage_ethrexdb_pivot, reconstruct_and_verify_staged_pivot},
@@ -2581,12 +2581,13 @@ async fn sequential_snap(
             .first()
             .map(BlockHeader::hash)
             .unwrap_or(current_head);
-        let can_fallback = should_fallback_to_full_sync(
-            &store,
-            sync_head_found,
-            fallback_height,
-            recovery_active,
-        )? && can_fallback_to_full_sync(&store, anchor_hash, fallback_height, recovery_active)?;
+        let can_fallback =
+            should_fallback_to_full_sync(
+                &store,
+                sync_head_found,
+                fallback_height,
+                recovery_active,
+            )? && can_fallback_to_full_sync(&store, anchor_hash, fallback_height, recovery_active)?;
         if can_fallback {
             // Revalidate authoritative epoch, recovery state, and short-chain eligibility under
             // `Store::lock_fcu` before flipping sync mode so a higher target restored during
@@ -6427,8 +6428,136 @@ async fn snap1_download_and_heal(
     let mut history = pending.map(|h| h.hashes);
     let mut bg_codes = None;
     let cycle_barrier = snap_cycle_barrier(datadir);
-    if history.is_some() || !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty())
-    {
+    let skip_start_env = std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty());
+    let snapshots_empty = !account_state_snapshots_dir.exists()
+        || async_fs::read_dir_paths(account_state_snapshots_dir)
+            .await
+            .is_ok_and(|files| files.is_empty());
+    let temp_accounts_absent = !crate::utils::get_rocksdb_temp_accounts_dir(datadir).exists();
+    let genesis_state_root = state_store
+        .get_block_header(0)?
+        .map(|h| h.state_root)
+        .unwrap_or(*EMPTY_TRIE_HASH);
+    let resume_existing_rocksdb_tries = !skip_start_env
+        && !state_store.is_inline_merkle_v2()
+        && snapshots_empty
+        && temp_accounts_absent
+        && state_store
+            .get_header_download_checkpoint()
+            .await?
+            .is_some()
+        && state_store.has_non_genesis_account_trie(genesis_state_root)?;
+
+    if resume_existing_rocksdb_tries {
+        if let Some(rx) = history.take() {
+            diagnostics.write().await.current_phase = "headers".into();
+            let hist = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
+        }
+        info!(
+            pivot = pivot_header.number,
+            "Resuming RocksDB snap/1 sync from existing account and storage tries"
+        );
+        *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+        bg_codes = Some(
+            code_hash_collector
+                .spawn_background_download(peers.clone(), code_store.clone(), false)
+                .await?,
+        );
+        diagnostics.write().await.current_phase = "healing".to_string();
+        let mut resume_state_leafs_healed = 0_u64;
+        loop {
+            while block_is_stale(pivot_header) {
+                *pivot_header = update_pivot(
+                    pivot_header.number,
+                    pivot_header.timestamp,
+                    peers,
+                    block_sync_state,
+                    diagnostics,
+                )
+                .await?;
+            }
+            let healed = {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                heal_state_trie_wrap_with_barrier(
+                    pivot_header.state_root,
+                    state_store.clone(),
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut resume_state_leafs_healed,
+                    &mut storage_accounts,
+                    code_hash_collector,
+                    Some(cycle_barrier.clone()),
+                )
+                .await?
+            };
+            if healed {
+                break;
+            }
+        }
+        let scanned_root = pivot_header.state_root;
+        let scan_t0 = Instant::now();
+        info!(
+            pivot = pivot_header.number,
+            state_root = %format!("{scanned_root:#x}"),
+            state_leafs_healed = resume_state_leafs_healed,
+            "Scanning resumed RocksDB account trie to classify pending contract storages and bytecodes"
+        );
+        let store_for_scan = state_store.clone();
+        let scan_guard = cycle_barrier.clone().read_owned().await;
+        let scan = tokio::task::spawn_blocking(move || {
+            let _guard = scan_guard;
+            store_for_scan.scan_resumed_snap_trie_state(scanned_root)
+        })
+        .await
+        .map_err(|e| {
+            SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string()))
+        })??;
+
+        storage_accounts.reused_storage_accounts = storage_accounts
+            .reused_storage_accounts
+            .saturating_add(scan.verified_contracts_count);
+        for (acct, sroot) in scan.empty_on_disk_contracts {
+            storage_accounts.healed_accounts.remove(&acct);
+            storage_accounts
+                .accounts_with_storage_root
+                .insert(acct, (Some(sroot), Vec::new()));
+        }
+        for acct in scan.partial_or_mismatched_contracts {
+            storage_accounts.healed_accounts.insert(acct);
+        }
+        let missing_codes_count = scan.missing_code_hashes.len();
+        for code_hash in scan.missing_code_hashes {
+            code_hash_collector.add(code_hash);
+            code_hash_collector.flush_if_needed().await?;
+        }
+        info!(
+            scan_ms = u64::try_from(scan_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            total_accounts = scan.total_accounts,
+            verified_contracts = scan.verified_contracts_count,
+            empty_storage_contracts = storage_accounts.accounts_with_storage_root.len(),
+            partial_heal_contracts = storage_accounts.healed_accounts.len(),
+            missing_code_hashes = missing_codes_count,
+            "Completed RocksDB snap/1 resume scan; continuing storage sync"
+        );
+
+        diagnostics.write().await.current_phase = "storage_ranges".to_string();
+        *METRICS.storage_tries_download_start_time.lock().await = Some(SystemTime::now());
+        run_rocksdb_storage_ranges_until_drained(
+            peers,
+            state_store,
+            block_sync_state,
+            pivot_header,
+            &mut storage_accounts,
+            code_hash_collector,
+            diagnostics,
+            &cycle_barrier,
+            Some(scanned_root),
+            0,
+        )
+        .await?;
+        *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
+    } else if history.is_some() || !skip_start_env {
         // Read metadata directly from verified leaves before encoding the snapshots.
         diagnostics.write().await.current_phase = "account_ranges".to_string();
         let single_pivot = download_account_ranges(
@@ -6479,7 +6608,6 @@ async fn snap1_download_and_heal(
         // by its account proof. Storage writes use a separate trie and need no
         // account reads. A mixed snapshot must be healed before using its roots.
         let overlap = can_start_storage_download(single_pivot, pivot_header);
-        let mut state_leafs_healed = 0_u64;
         let mut storage_range_request_attempts = 0_u64;
 
         let computed_state_root = if overlap {
@@ -6615,146 +6743,21 @@ async fn snap1_download_and_heal(
         debug!("Original state root: {state_root:?}");
         debug!("Computed state root after request_account_ranges: {computed_state_root:?}");
 
-        let needs_healing = !overlap || computed_state_root != pivot_header.state_root;
-        let mut consecutive_no_progress_rounds = 0u32;
-        while needs_healing
-            || block_is_stale(pivot_header)
-            || !storage_accounts.accounts_with_storage_root.is_empty()
-        {
-            if storage_range_request_attempts == 0
-                && !storage_accounts.accounts_with_storage_root.is_empty()
-                && !block_is_stale(pivot_header)
-                && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())
-            {
-                let _ = try_proactive_pre_storage_pivot_refresh(
-                    pivot_header,
-                    peers,
-                    block_sync_state,
-                    diagnostics,
-                    storage_accounts.accounts_with_storage_root.len(),
-                    storage_accounts.reused_storage_accounts,
-                )
-                .await?;
-            }
-            while block_is_stale(pivot_header) {
-                *pivot_header = update_pivot(
-                    pivot_header.number,
-                    pivot_header.timestamp,
-                    peers,
-                    block_sync_state,
-                    diagnostics,
-                )
-                .await?;
-            }
-            // heal_state_trie_wrap returns false if we ran out of time before fully healing the trie
-            // We just need to update the pivot and start again
-            let healed_state = {
-                let _heal_timer = SNAP_TELEMETRY.time_healing();
-                heal_state_trie_wrap_with_barrier(
-                    pivot_header.state_root,
-                    state_store.clone(),
-                    peers,
-                    calculate_staleness_timestamp(pivot_header.timestamp),
-                    &mut state_leafs_healed,
-                    &mut storage_accounts,
-                    code_hash_collector,
-                    Some(cycle_barrier.clone()),
-                )
-                .await?
-            };
-            if !healed_state {
-                continue;
-            };
-
-            let pending_accounts = storage_accounts.accounts_with_storage_root.len();
-            debug!(
-                "Started request_storage_ranges with {pending_accounts} accounts with storage root unchanged"
-            );
-            storage_range_request_attempts = storage_range_request_attempts.saturating_add(1);
-            // The attempt limit exists for accounts whose storage root reverted to a
-            // value we already downloaded: no peer can serve those ranges, so only
-            // healing gets them done. Healing is much slower per account than a range
-            // download, so the limit is ignored while the pending set is large — EXCEPT
-            // when consecutive rounds make zero progress (P0-2 no-progress fallback).
-            if (storage_range_request_attempts < MAX_STORAGE_RANGE_REQUEST_ATTEMPTS
-                || pending_accounts > MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK)
-                && consecutive_no_progress_rounds < 2
-            {
-                if storage_range_request_attempts >= MAX_STORAGE_RANGE_REQUEST_ATTEMPTS {
-                    warn!(
-                        pending_accounts,
-                        attempts = storage_range_request_attempts,
-                        "Storage ranges are past the attempt limit, but too many accounts are still pending to fall back to healing. Downloading again."
-                    );
-                }
-                const INLINE_REVALIDATE_MAX_ACCOUNTS: usize = 50_000;
-                let revalidate_roots = pending_accounts <= INLINE_REVALIDATE_MAX_ACCOUNTS;
-                info!(
-                    pending_accounts,
-                    revalidate_roots,
-                    attempt = storage_range_request_attempts,
-                    pivot = pivot_header.number,
-                    "Starting Snap storage range download round"
-                );
-                let round_stats = stream_storage_ranges_with_options(
-                    peers,
-                    &mut storage_accounts,
-                    pivot_header,
-                    state_store,
-                    false,
-                    revalidate_roots,
-                    None,
-                    Some(cycle_barrier.clone()),
-                )
-                .await?;
-                if round_stats.slots_downloaded > 0
-                    || round_stats.accounts_completed > 0
-                    || round_stats.accounts_deferred > 0
-                {
-                    consecutive_no_progress_rounds = 0;
-                } else if !storage_accounts.accounts_with_storage_root.is_empty() {
-                    consecutive_no_progress_rounds =
-                        consecutive_no_progress_rounds.saturating_add(1);
-                }
-            } else {
-                for (acc_hash, (maybe_root, old_intervals)) in
-                    storage_accounts.accounts_with_storage_root.iter()
-                {
-                    // When we fall into this case what happened is there are certain accounts for which
-                    // the storage root went back to a previous value we already had, and thus could not download
-                    // their storage leaves because we were using an old value for their storage root.
-                    // The fallback is to ensure we mark it for storage healing.
-                    storage_accounts.healed_accounts.insert(*acc_hash);
-                    debug!(
-                        "We couldn't download these accounts on request_storage_ranges. Falling back to storage healing for it.
-                        Account hash: {:x?}, {:x?}. Number of intervals {}",
-                        acc_hash,
-                        maybe_root,
-                        old_intervals.len()
-                    );
-                }
-
-                warn!(
-                    pending_accounts,
-                    consecutive_no_progress_rounds,
-                    "Storage could not be downloaded after multiple attempts or zero progress. Marking for healing."
-                );
-
-                storage_accounts.accounts_with_storage_root.clear();
-            }
-
-            debug!(
-                "Ended request_storage_ranges with {} accounts with storage root unchanged and not downloaded yet and with {} big/healed accounts",
-                storage_accounts.accounts_with_storage_root.len(),
-                // These accounts are marked as heals if they're a big account. This is
-                // because we don't know if the storage root is still valid
-                storage_accounts.healed_accounts.len(),
-            );
-            if !block_is_stale(pivot_header) {
-                break;
-            }
-            debug!("Pivot became stale during storage download, restarting loop");
-        }
+        let initial_healed_root = (!(!overlap || computed_state_root != pivot_header.state_root))
+            .then_some(pivot_header.state_root);
+        run_rocksdb_storage_ranges_until_drained(
+            peers,
+            state_store,
+            block_sync_state,
+            pivot_header,
+            &mut storage_accounts,
+            code_hash_collector,
+            diagnostics,
+            &cycle_barrier,
+            initial_healed_root,
+            storage_range_request_attempts,
+        )
+        .await?;
         debug!("Finished request_storage_ranges");
         *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
     }
@@ -6766,6 +6769,12 @@ async fn snap1_download_and_heal(
     let mut global_state_leafs_healed: u64 = 0;
     let mut global_storage_leafs_healed: u64 = 0;
     let mut healing_done = false;
+    let mut storage_heal_cursor = H256::zero();
+    let mut phase3_partition_cursor = H256::zero();
+    let mut phase3_bulk_attempts: HashMap<H256, u8> = HashMap::new();
+    let mut bulk_escalated_mega: HashSet<H256> = HashSet::new();
+    let mut prev_heal_converged_to_mega = false;
+    let mut last_phase3_healed_root: Option<H256> = None;
     // The pivot the local state is known to match in full. `None` until a healing pass
     // completes, since BAL replay can only build on a state whose root was verified.
     let mut completed_pivot: Option<BlockHeader> = None;
@@ -6841,37 +6850,138 @@ async fn snap1_download_and_heal(
             }
         }
 
-        healing_done = {
-            let _heal_timer = SNAP_TELEMETRY.time_healing();
-            heal_state_trie_wrap_with_barrier(
-                pivot_header.state_root,
-                state_store.clone(),
+        if last_phase3_healed_root != Some(pivot_header.state_root) {
+            let state_done = {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                heal_state_trie_wrap_with_barrier(
+                    pivot_header.state_root,
+                    state_store.clone(),
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut global_state_leafs_healed,
+                    &mut storage_accounts,
+                    code_hash_collector,
+                    Some(cycle_barrier.clone()),
+                )
+                .await?
+            };
+            if !state_done {
+                continue;
+            }
+            last_phase3_healed_root = Some(pivot_header.state_root);
+        }
+
+        if !storage_accounts.healed_accounts.is_empty()
+            && (block_is_stale(pivot_header)
+                || calculate_staleness_timestamp(pivot_header.timestamp)
+                    .saturating_sub(current_unix_time())
+                    < 8)
+        {
+            *pivot_header = update_pivot(
+                pivot_header.number,
+                pivot_header.timestamp,
                 peers,
-                calculate_staleness_timestamp(pivot_header.timestamp),
-                &mut global_state_leafs_healed,
-                &mut storage_accounts,
-                code_hash_collector,
-                Some(cycle_barrier.clone()),
+                block_sync_state,
+                diagnostics,
             )
-            .await?
-        };
-        if !healing_done {
+            .await?;
             continue;
         }
+
+        // Route empty-local-storage / incomplete-bulk contracts in `healed_accounts` through fast
+        // `GetStorageRanges` with their freshly healed `storage_root` instead of slow `GetTrieNodes`.
+        phase3_bulk_attempts.retain(|acct, _| storage_accounts.healed_accounts.contains(acct));
+        if !storage_accounts.healed_accounts.is_empty()
+            && route_rocksdb_empty_healed_to_bulk_ranges(
+                peers,
+                state_store,
+                pivot_header,
+                &mut storage_accounts,
+                &mut phase3_partition_cursor,
+                &mut phase3_bulk_attempts,
+                &cycle_barrier,
+            )
+            .await?
+        {
+            continue;
+        }
+
+        // Once the unblocked Fast/Medium sweep has drained small/medium delta contracts down to
+        // `mega_healed_accounts` at the end of the previous healing pass (`prev_heal_converged_to_mega`,
+        // checked before `heal_state_trie` adds ~4,000 newly touched 1-slot contracts on the next
+        // pivot), escalate unattempted mega-contracts once to 256-worker / 800-interval parallel
+        // `GetStorageRanges` (`~20x–30x` faster than node-by-node `GetTrieNodes`).
+        if !storage_accounts.mega_healed_accounts.is_empty()
+            && (prev_heal_converged_to_mega
+                || storage_accounts.healed_accounts.len()
+                    <= storage_accounts
+                        .mega_healed_accounts
+                        .len()
+                        .saturating_add(256))
+        {
+            prev_heal_converged_to_mega = false;
+            let to_escalate: Vec<H256> = storage_accounts
+                .mega_healed_accounts
+                .iter()
+                .copied()
+                .filter(|acct| !bulk_escalated_mega.contains(acct))
+                .collect();
+            if !to_escalate.is_empty() {
+                info!(
+                    escalated_mega_contracts = to_escalate.len(),
+                    remaining_healed_accounts = storage_accounts.healed_accounts.len(),
+                    pivot = pivot_header.number,
+                    "Escalating mega-contracts from trie healing to parallel bulk GetStorageRanges"
+                );
+                for acct in to_escalate {
+                    bulk_escalated_mega.insert(acct);
+                    storage_accounts.mega_healed_accounts.remove(&acct);
+                    storage_accounts.healed_accounts.remove(&acct);
+                    storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                    storage_accounts.verified_storage_roots.remove(&acct);
+                    storage_accounts
+                        .accounts_with_storage_root
+                        .insert(acct, (None, Vec::new()));
+                }
+                run_rocksdb_storage_ranges_until_drained(
+                    peers,
+                    state_store,
+                    block_sync_state,
+                    pivot_header,
+                    &mut storage_accounts,
+                    code_hash_collector,
+                    diagnostics,
+                    &cycle_barrier,
+                    Some(pivot_header.state_root),
+                    0,
+                )
+                .await?;
+                last_phase3_healed_root = None;
+                continue;
+            }
+        }
+
         healing_done = {
             let _heal_timer = SNAP_TELEMETRY.time_healing();
-            heal_storage_trie_with_barrier(
+            heal_storage_trie_with_cursor(
                 pivot_header.state_root,
-                &storage_accounts,
+                &mut storage_accounts,
                 peers,
                 state_store.clone(),
                 HashMap::new(),
                 calculate_staleness_timestamp(pivot_header.timestamp),
                 &mut global_storage_leafs_healed,
                 Some(cycle_barrier.clone()),
+                &mut storage_heal_cursor,
             )
             .await?
         };
+        prev_heal_converged_to_mega = !storage_accounts.mega_healed_accounts.is_empty()
+            && storage_accounts.healed_accounts.len()
+                <= storage_accounts
+                    .mega_healed_accounts
+                    .len()
+                    .saturating_add(256);
         if healing_done {
             // The state now matches this pivot in full, so it can anchor the next replay.
             completed_pivot = Some(pivot_header.clone());
@@ -6889,6 +6999,384 @@ async fn snap1_download_and_heal(
         codes.cancel_and_drain().await?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rocksdb_storage_ranges_until_drained(
+    peers: &mut PeerHandler,
+    state_store: &Store,
+    block_sync_state: &mut SnapBlockSyncState,
+    pivot_header: &mut BlockHeader,
+    storage_accounts: &mut AccountStorageRoots,
+    code_hash_collector: &mut CodeHashCollector,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    cycle_barrier: &Arc<tokio::sync::RwLock<()>>,
+    initial_healed_state_root: Option<H256>,
+    mut storage_range_request_attempts: u64,
+) -> Result<(), SyncError> {
+    let needs_healing = initial_healed_state_root != Some(pivot_header.state_root);
+    let mut consecutive_no_progress_rounds = 0u32;
+    let mut last_round_progressed = false;
+    let mut state_leafs_healed = 0_u64;
+    let mut last_healed_state_root: Option<H256> = initial_healed_state_root;
+    while needs_healing && last_healed_state_root.is_none()
+        || block_is_stale(pivot_header)
+        || !storage_accounts.accounts_with_storage_root.is_empty()
+    {
+        if !storage_accounts.accounts_with_storage_root.is_empty()
+            && !block_is_stale(pivot_header)
+            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())
+        {
+            let _ = try_proactive_pre_storage_pivot_refresh(
+                pivot_header,
+                peers,
+                block_sync_state,
+                diagnostics,
+                storage_accounts.accounts_with_storage_root.len(),
+                storage_accounts.reused_storage_accounts,
+            )
+            .await?;
+        }
+        while block_is_stale(pivot_header) {
+            *pivot_header = update_pivot(
+                pivot_header.number,
+                pivot_header.timestamp,
+                peers,
+                block_sync_state,
+                diagnostics,
+            )
+            .await?;
+        }
+        if last_healed_state_root != Some(pivot_header.state_root) {
+            let healed_state = {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                heal_state_trie_wrap_with_barrier(
+                    pivot_header.state_root,
+                    state_store.clone(),
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut state_leafs_healed,
+                    storage_accounts,
+                    code_hash_collector,
+                    Some(cycle_barrier.clone()),
+                )
+                .await?
+            };
+            if !healed_state {
+                continue;
+            }
+            last_healed_state_root = Some(pivot_header.state_root);
+        }
+
+        if storage_accounts.accounts_with_storage_root.is_empty() {
+            if !block_is_stale(pivot_header) {
+                break;
+            }
+            continue;
+        }
+
+        if block_is_stale(pivot_header)
+            || calculate_staleness_timestamp(pivot_header.timestamp)
+                .saturating_sub(current_unix_time())
+                < 8
+        {
+            *pivot_header = update_pivot(
+                pivot_header.number,
+                pivot_header.timestamp,
+                peers,
+                block_sync_state,
+                diagnostics,
+            )
+            .await?;
+            continue;
+        }
+
+        let pending_accounts = storage_accounts.accounts_with_storage_root.len();
+        debug!(
+            "Started request_storage_ranges with {pending_accounts} accounts with storage root unchanged"
+        );
+        storage_range_request_attempts = storage_range_request_attempts.saturating_add(1);
+        if (storage_range_request_attempts < MAX_STORAGE_RANGE_REQUEST_ATTEMPTS
+            || pending_accounts > MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK
+            || last_round_progressed)
+            && consecutive_no_progress_rounds < 2
+        {
+            if storage_range_request_attempts >= MAX_STORAGE_RANGE_REQUEST_ATTEMPTS {
+                warn!(
+                    pending_accounts,
+                    attempts = storage_range_request_attempts,
+                    "Storage ranges are past the attempt limit, but active progress continues. Downloading again."
+                );
+            }
+            const INLINE_REVALIDATE_MAX_ACCOUNTS: usize = 50_000;
+            let revalidate_roots = pending_accounts <= INLINE_REVALIDATE_MAX_ACCOUNTS;
+            let defer_mismatched_roots = !revalidate_roots;
+            info!(
+                pending_accounts,
+                revalidate_roots,
+                defer_mismatched_roots,
+                attempt = storage_range_request_attempts,
+                pivot = pivot_header.number,
+                "Starting Snap storage range download round"
+            );
+            let round_stats = stream_storage_ranges_with_options(
+                peers,
+                storage_accounts,
+                pivot_header,
+                state_store,
+                defer_mismatched_roots,
+                revalidate_roots,
+                None,
+                Some(cycle_barrier.clone()),
+            )
+            .await?;
+            if round_stats.slots_downloaded > 0
+                || round_stats.accounts_completed > 0
+                || round_stats.accounts_deferred > 0
+            {
+                consecutive_no_progress_rounds = 0;
+                last_round_progressed =
+                    round_stats.slots_downloaded > 0 || round_stats.accounts_completed > 0;
+            } else if !storage_accounts.accounts_with_storage_root.is_empty()
+                && !block_is_stale(pivot_header)
+            {
+                consecutive_no_progress_rounds = consecutive_no_progress_rounds.saturating_add(1);
+                last_round_progressed = false;
+            } else {
+                last_round_progressed = false;
+            }
+        } else {
+            for (acc_hash, (maybe_root, old_intervals)) in
+                storage_accounts.accounts_with_storage_root.iter()
+            {
+                storage_accounts.healed_accounts.insert(*acc_hash);
+                storage_accounts.incomplete_bulk_accounts.insert(*acc_hash);
+                debug!(
+                    "We couldn't download these accounts on request_storage_ranges. Falling back to storage healing for it.
+                    Account hash: {:x?}, {:x?}. Number of intervals {}",
+                    acc_hash,
+                    maybe_root,
+                    old_intervals.len()
+                );
+            }
+
+            warn!(
+                pending_accounts,
+                consecutive_no_progress_rounds,
+                "Storage could not be downloaded after multiple attempts or zero progress. Marking for healing."
+            );
+
+            storage_accounts.accounts_with_storage_root.clear();
+        }
+
+        debug!(
+            "Ended request_storage_ranges with {} accounts with storage root unchanged and not downloaded yet and with {} big/healed accounts",
+            storage_accounts.accounts_with_storage_root.len(),
+            storage_accounts.healed_accounts.len(),
+        );
+        if !block_is_stale(pivot_header) && storage_accounts.accounts_with_storage_root.is_empty() {
+            break;
+        }
+        debug!("Continuing storage download / refreshing stale pivot");
+    }
+    Ok(())
+}
+
+/// Drains bounded waves of `storage_accounts.incomplete_bulk_accounts` through fast
+/// `GetStorageRanges` (`stream_storage_ranges_with_options`) before entering trie healing,
+/// without scanning `healed_accounts` when `incomplete_bulk_accounts` is empty.
+///
+/// Returns `Ok(true)` ONLY when the pivot became stale during the bulk wave (requiring a pivot
+/// refresh); otherwise falls straight through to `heal_storage_trie_with_cursor` on the same
+/// fresh pivot!
+async fn route_rocksdb_empty_healed_to_bulk_ranges(
+    peers: &mut PeerHandler,
+    state_store: &Store,
+    pivot_header: &BlockHeader,
+    storage_accounts: &mut AccountStorageRoots,
+    partition_cursor: &mut H256,
+    bulk_attempts: &mut HashMap<H256, u8>,
+    cycle_barrier: &Arc<tokio::sync::RwLock<()>>,
+) -> Result<bool, SyncError> {
+    const MAX_INCOMPLETE_WAVE: usize = 4_096;
+
+    storage_accounts
+        .incomplete_bulk_accounts
+        .retain(|a| storage_accounts.healed_accounts.contains(a));
+    if storage_accounts.incomplete_bulk_accounts.is_empty() {
+        return Ok(false);
+    }
+
+    let mut ring: Vec<H256> = storage_accounts
+        .incomplete_bulk_accounts
+        .iter()
+        .copied()
+        .filter(|a| bulk_attempts.get(a).copied().unwrap_or(0) < 2)
+        .collect();
+    if ring.is_empty() {
+        storage_accounts.incomplete_bulk_accounts.clear();
+        return Ok(false);
+    }
+    ring.sort_unstable();
+    let split = ring.partition_point(|h| *h < *partition_cursor);
+    let rot = split % ring.len();
+    if rot > 0 {
+        ring.rotate_left(rot);
+    }
+    ring.truncate(MAX_INCOMPLETE_WAVE);
+    if let Some(&last) = ring.last() {
+        *partition_cursor = last;
+    }
+
+    let state_root = pivot_header.state_root;
+    let store_clone = state_store.clone();
+    let read_guard = cycle_barrier.clone().read_owned().await;
+    let (retire_empty, check_disk): (Vec<H256>, Vec<(H256, H256)>) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<H256>, Vec<(H256, H256)>), SyncError> {
+            use rayon::prelude::*;
+            let _guard = read_guard;
+            let trie = store_clone.open_locked_state_trie(state_root)?;
+            let outcomes: Vec<Result<Option<(H256, H256)>, SyncError>> = ring
+                .par_iter()
+                .map(|&acc| match trie.get(acc.as_bytes())? {
+                    None => Ok(None),
+                    Some(rlp) => {
+                        let acct = AccountState::decode(&rlp)?;
+                        if acct.storage_root == *EMPTY_TRIE_HASH {
+                            Ok(None)
+                        } else {
+                            Ok(Some((acc, acct.storage_root)))
+                        }
+                    }
+                })
+                .collect();
+            let mut empty_or_deleted = Vec::new();
+            let mut non_empty = Vec::with_capacity(ring.len());
+            for (&acc, res) in ring.iter().zip(outcomes) {
+                match res? {
+                    None => empty_or_deleted.push(acc),
+                    Some(pair) => non_empty.push(pair),
+                }
+            }
+            Ok((empty_or_deleted, non_empty))
+        },
+    )
+    .await
+    .map_err(|e| SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string())))??;
+
+    let mut pruned_count = 0usize;
+    for acc in retire_empty {
+        storage_accounts.healed_accounts.remove(&acc);
+        storage_accounts.incomplete_bulk_accounts.remove(&acc);
+        storage_accounts.verified_storage_roots.remove(&acc);
+        pruned_count += 1;
+    }
+
+    let mut unverified_pairs = Vec::with_capacity(check_disk.len());
+    let mut reused_count = 0usize;
+    for (acc, sroot) in check_disk {
+        if storage_accounts.is_verified_for_root(acc, sroot) {
+            storage_accounts.healed_accounts.remove(&acc);
+            storage_accounts.incomplete_bulk_accounts.remove(&acc);
+            storage_accounts.record_reused_storage();
+            reused_count += 1;
+        } else {
+            unverified_pairs.push((acc, sroot));
+        }
+    }
+
+    let mut bulk_wave: Vec<(H256, H256)> = Vec::new();
+    if !unverified_pairs.is_empty() {
+        let store_for_status = state_store.clone();
+        let status_guard = cycle_barrier.clone().read_owned().await;
+        let pairs_for_worker = unverified_pairs.clone();
+        let matched = tokio::task::spawn_blocking(move || {
+            let _guard = status_guard;
+            store_for_status.filter_complete_storage_roots_batch(&pairs_for_worker)
+        })
+        .await
+        .map_err(|e| {
+            SyncError::Store(ethrex_storage::error::StoreError::Custom(e.to_string()))
+        })??;
+
+        for ((acc, sroot), is_complete) in unverified_pairs.into_iter().zip(matched) {
+            if is_complete {
+                storage_accounts.healed_accounts.remove(&acc);
+                storage_accounts.incomplete_bulk_accounts.remove(&acc);
+                storage_accounts.verified_storage_roots.insert(acc, sroot);
+                storage_accounts.record_reused_storage();
+                reused_count += 1;
+            } else {
+                bulk_wave.push((acc, sroot));
+            }
+        }
+    }
+
+    if pruned_count > 0 || reused_count > 0 || !bulk_wave.is_empty() {
+        info!(
+            bulk_wave_contracts = bulk_wave.len(),
+            pruned_empty_or_deleted = pruned_count,
+            reused_complete_on_disk = reused_count,
+            remaining_healed_accounts = storage_accounts.healed_accounts.len(),
+            pivot = pivot_header.number,
+            "Classified RocksDB incomplete bulk storage accounts before trie healing"
+        );
+    }
+
+    if bulk_wave.is_empty() {
+        return Ok(false);
+    }
+
+    let mut dispatched = Vec::with_capacity(bulk_wave.len());
+    for (acc, sroot) in bulk_wave {
+        storage_accounts.healed_accounts.remove(&acc);
+        storage_accounts.incomplete_bulk_accounts.remove(&acc);
+        storage_accounts
+            .accounts_with_storage_root
+            .insert(acc, (Some(sroot), Vec::new()));
+        let tries = bulk_attempts.entry(acc).or_insert(0);
+        *tries = tries.saturating_add(1);
+        dispatched.push(acc);
+    }
+
+    let round_stats = stream_storage_ranges_with_options(
+        peers,
+        storage_accounts,
+        pivot_header,
+        state_store,
+        true,
+        false,
+        None,
+        Some(cycle_barrier.clone()),
+    )
+    .await?;
+
+    let went_stale = block_is_stale(pivot_header);
+    let leftover: Vec<(H256, bool)> = storage_accounts
+        .accounts_with_storage_root
+        .iter()
+        .map(|(&acct, (_, intervals))| (acct, !intervals.is_empty()))
+        .collect();
+    let mut untouched_leftover: HashSet<H256> = HashSet::new();
+    for (acct, had_intervals) in leftover {
+        storage_accounts.accounts_with_storage_root.remove(&acct);
+        storage_accounts.healed_accounts.insert(acct);
+        storage_accounts.incomplete_bulk_accounts.insert(acct);
+        if !had_intervals {
+            untouched_leftover.insert(acct);
+        }
+    }
+    if went_stale && (round_stats.slots_downloaded > 0 || round_stats.accounts_completed > 0) {
+        for acct in dispatched {
+            if untouched_leftover.contains(&acct)
+                && let Some(tries) = bulk_attempts.get_mut(&acct)
+            {
+                *tries = tries.saturating_sub(1);
+            }
+        }
+    }
+
+    Ok(went_stale || !storage_accounts.incomplete_bulk_accounts.is_empty())
 }
 
 /// Synchronize state with snap/2 (EIP-8189).

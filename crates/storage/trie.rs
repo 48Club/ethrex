@@ -579,7 +579,12 @@ impl TrieDB for BackendTrieDB {
         self.write_batch(|tx| {
             for (key, value) in key_values {
                 let key = self.make_key(key);
-                tx.put(self.table_for_key(&key), &key, &value)?;
+                let table = self.table_for_key(&key);
+                if value.is_empty() {
+                    tx.delete(table, &key)?;
+                } else {
+                    tx.put(table, &key, &value)?;
+                }
             }
             Ok(())
         })

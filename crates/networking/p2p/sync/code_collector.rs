@@ -64,13 +64,30 @@ pub struct CodeHashCollector {
 }
 
 impl CodeHashCollector {
-    /// Creates a new code collector
+    /// Creates a new code collector, advancing `file_index` past any existing spill chunks so
+    /// resumed SnapSync runs never overwrite previously persisted bytecode hash batches.
     pub fn new(snapshots_dir: PathBuf) -> Self {
+        let next_index = std::fs::read_dir(&snapshots_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("bytecode_hashes_chunk.rlp.")?
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|idx| idx.checked_add(1))
+            })
+            .max()
+            .unwrap_or(0);
         Self {
             buffer: HashSet::new(),
             seen: HashSet::new(),
             snapshots_dir,
-            file_index: 0,
+            file_index: next_index,
             disk_tasks: JoinSet::new(),
         }
     }

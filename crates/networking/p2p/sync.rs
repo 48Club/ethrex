@@ -1386,6 +1386,11 @@ pub struct AccountStorageRoots {
     /// `GetStorageRanges` after State Healing refreshes their pivot `storage_root` instead
     /// of downloading millions of slots via `GetTrieNodes`.
     pub incomplete_bulk_accounts: HashSet<H256>,
+    /// Contracts discovered to require mega-scale storage healing (`> MEGA_CONTRACT_NODE_THRESHOLD`
+    /// missing trie nodes). Persisted in deterministic `BTreeSet` order across pivot rotations so
+    /// `StorageHealer` pins and drills at most `MAX_CONCURRENT_MEGA_CONTRACTS` mega-contracts
+    /// continuously until completion without blocking the Fast/Medium sweep.
+    pub mega_healed_accounts: std::collections::BTreeSet<H256>,
     /// Compact per-account bitflags packing:
     /// - bit 0 (`0x01`): `delta_heal_eligible` (complete storage base on disk; route to delta heal
     ///   across arbitrary P0 -> P1 -> P2 rotations instead of bulk re-download),
@@ -1572,6 +1577,7 @@ impl AccountStorageRoots {
         self.accounts_with_storage_root.clear();
         self.healed_accounts.clear();
         self.incomplete_bulk_accounts.clear();
+        self.mega_healed_accounts.clear();
         self.verified_storage_roots.clear();
         self.clear_auxiliary_flags();
         self.healed_overflow.clear()
@@ -1627,6 +1633,7 @@ impl AccountStorageRoots {
     #[inline]
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
         self.incomplete_bulk_accounts.remove(&account_hash);
+        self.mega_healed_accounts.remove(&account_hash);
         self.clear_delta_heal_eligible(&account_hash);
         self.clear_persisted_storage(&account_hash);
         self.clear_post_heal_deferred(&account_hash);
@@ -1787,6 +1794,7 @@ impl AccountStorageRoots {
     #[inline]
     pub fn retire_terminal_account_flags(&mut self, account_hash: &H256) {
         self.incomplete_bulk_accounts.remove(account_hash);
+        self.mega_healed_accounts.remove(account_hash);
         self.clear_delta_heal_eligible(account_hash);
         self.clear_persisted_storage(account_hash);
         self.clear_post_heal_deferred(account_hash);

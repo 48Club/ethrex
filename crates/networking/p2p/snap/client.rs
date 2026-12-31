@@ -922,19 +922,48 @@ struct GroupedStorageAccounts {
 /// and already-verified unchanged accounts in `reused_accounts` (P1).
 /// When `revalidate_roots` is `true`, always queries `lookup` so deleted/mutated cached roots
 /// from earlier pivots are pruned/updated immediately post-healing (P1-1).
+/// Maximum pending contract accounts grouped per sub-round chunk inside
+/// [`stream_storage_ranges_with_options`]. Keeps per-chunk `BTreeMap` -> `IndexMap` grouping
+/// under ~50ms (instead of 40-50s across 45M+ contracts on BSC, which would otherwise consume
+/// an entire 50s sub-second-chain pivot window before dispatching a single `GetStorageRanges`).
+const MAX_STORAGE_ACCOUNTS_PER_CHUNK: usize = 150_000;
+
+#[cfg(test)]
 fn group_storage_accounts(
     roots: &AccountStorageRoots,
     revalidate_roots: bool,
-    mut lookup: impl FnMut(H256) -> Result<Option<H256>, SnapError>,
+    lookup: impl FnMut(H256) -> Result<Option<H256>, SnapError>,
 ) -> Result<GroupedStorageAccounts, SnapError> {
+    group_storage_accounts_capped(roots, revalidate_roots, None, lookup).map(|(grouped, _)| grouped)
+}
+
+fn group_storage_accounts_capped(
+    roots: &AccountStorageRoots,
+    revalidate_roots: bool,
+    max_accounts: Option<usize>,
+    mut lookup: impl FnMut(H256) -> Result<Option<H256>, SnapError>,
+) -> Result<(GroupedStorageAccounts, Vec<(H256, H256)>), SnapError> {
     let mut has_intervals = false;
     let mut stale_empty_or_deleted = Vec::new();
     let mut reused_accounts = Vec::new();
+    let mut resolved_roots = Vec::new();
     let mut groups = IndexMap::<H256, StorageOwners>::new();
+    let mut inspected: usize = 0;
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
+        if let Some(cap) = max_accounts
+            && inspected >= cap
+        {
+            break;
+        }
+        inspected = inspected.saturating_add(1);
         let root = if revalidate_roots {
             match lookup(account)? {
-                Some(root) => root,
+                Some(root) => {
+                    if *known_root != Some(root) && root != *EMPTY_TRIE_HASH {
+                        resolved_roots.push((account, root));
+                    }
+                    root
+                }
                 None => {
                     stale_empty_or_deleted.push(account);
                     continue;
@@ -944,7 +973,12 @@ fn group_storage_accounts(
             match known_root {
                 Some(root) => *root,
                 None => match lookup(account)? {
-                    Some(root) => root,
+                    Some(root) => {
+                        if root != *EMPTY_TRIE_HASH {
+                            resolved_roots.push((account, root));
+                        }
+                        root
+                    }
                     None => {
                         stale_empty_or_deleted.push(account);
                         continue;
@@ -979,12 +1013,15 @@ fn group_storage_accounts(
     let shared_count = shared.len();
     ordered.extend(shared);
     ordered.rotate_right(shared_count);
-    Ok(GroupedStorageAccounts {
-        groups: ordered,
-        has_intervals,
-        stale_empty_or_deleted,
-        reused_accounts,
-    })
+    Ok((
+        GroupedStorageAccounts {
+            groups: ordered,
+            has_intervals,
+            stale_empty_or_deleted,
+            reused_accounts,
+        },
+        resolved_roots,
+    ))
 }
 
 // A pivot change can make another account the first owner of a shared
@@ -2971,16 +3008,44 @@ pub(crate) async fn stream_storage_ranges_with_options(
     // follow invalidations for that account.
     let mut writers =
         ParallelTrieStorageWriters::spawn_with_barrier(store.clone(), cycle_barrier).await;
-    let download_res = download_storage_ranges(
-        peers,
-        account_storage_roots,
-        pivot_header,
-        store,
-        &mut writers,
-        defer_mismatched_roots,
-        revalidate_roots,
-        stop_when,
-    )
+    let download_res: Result<TrieStorageRoundStats, SnapError> = async {
+        let mut total_stats = TrieStorageRoundStats::default();
+        loop {
+            let (chunk_stats, pruned_or_reused) = download_storage_ranges(
+                peers,
+                account_storage_roots,
+                pivot_header,
+                store,
+                &mut writers,
+                defer_mismatched_roots,
+                revalidate_roots,
+                stop_when,
+            )
+            .await?;
+            total_stats.slots_downloaded = total_stats
+                .slots_downloaded
+                .saturating_add(chunk_stats.slots_downloaded);
+            total_stats.accounts_completed = total_stats
+                .accounts_completed
+                .saturating_add(chunk_stats.accounts_completed);
+            total_stats.accounts_deferred = total_stats
+                .accounts_deferred
+                .saturating_add(chunk_stats.accounts_deferred);
+
+            let chunk_progressed = chunk_stats.slots_downloaded > 0
+                || chunk_stats.accounts_completed > 0
+                || chunk_stats.accounts_deferred > 0
+                || pruned_or_reused > 0;
+            if account_storage_roots.accounts_with_storage_root.is_empty()
+                || block_is_stale(pivot_header)
+                || stop_when.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || !chunk_progressed
+            {
+                break;
+            }
+        }
+        Ok(total_stats)
+    }
     .await;
     let finish_res = writers.finish().await;
     let stats = download_res?;
@@ -3004,7 +3069,7 @@ async fn download_storage_ranges(
     defer_mismatched_roots: bool,
     revalidate_roots: bool,
     stop_when: Option<&AtomicBool>,
-) -> Result<TrieStorageRoundStats, SnapError> {
+) -> Result<(TrieStorageRoundStats, usize), SnapError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
@@ -3012,16 +3077,41 @@ async fn download_storage_ranges(
     // P1-1 / P1-4: Missing (deleted) or empty-storage accounts in the healed trie are removed
     // cleanly from pending ranges instead of lingering with obsolete cached roots or failing;
     // already-verified accounts whose authoritative root is unchanged are reused directly.
-    let GroupedStorageAccounts {
-        groups,
-        has_intervals,
-        stale_empty_or_deleted,
-        reused_accounts,
-    } = group_storage_accounts(account_storage_roots, revalidate_roots, |account| {
-        Ok(store
-            .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
-            .map(|state| state.storage_root))
-    })?;
+    let mut cached_trie = None;
+    let (
+        GroupedStorageAccounts {
+            groups,
+            has_intervals,
+            stale_empty_or_deleted,
+            reused_accounts,
+        },
+        resolved_roots,
+    ) = group_storage_accounts_capped(
+        account_storage_roots,
+        revalidate_roots,
+        Some(MAX_STORAGE_ACCOUNTS_PER_CHUNK),
+        |account| {
+            let trie = match &cached_trie {
+                Some(t) => t,
+                None => cached_trie.insert(store.open_locked_state_trie(pivot_header.state_root)?),
+            };
+            match trie.get(account.as_bytes())? {
+                Some(rlp) => Ok(Some(AccountState::decode(&rlp)?.storage_root)),
+                None => Ok(None),
+            }
+        },
+    )?;
+    for (acct, resolved_root) in resolved_roots {
+        if let Some((slot, _)) = account_storage_roots
+            .accounts_with_storage_root
+            .get_mut(&acct)
+        {
+            *slot = Some(resolved_root);
+        }
+    }
+    let pruned_or_reused = reused_accounts
+        .len()
+        .saturating_add(stale_empty_or_deleted.len());
     for account in &reused_accounts {
         account_storage_roots
             .accounts_with_storage_root
@@ -3040,7 +3130,7 @@ async fn download_storage_ranges(
         account_storage_roots.healed_accounts.insert(acct);
     }
     if groups.is_empty() {
-        return Ok(TrieStorageRoundStats::default());
+        return Ok((TrieStorageRoundStats::default(), pruned_or_reused));
     }
     // Group contiguous bulk runs up to MAX_ADAPTIVE_STORAGE_BATCH; at dispatch time each
     // bulk task is sliced to the selected peer's adaptive `storage_batch_size` so fast
@@ -3242,25 +3332,22 @@ async fn download_storage_ranges(
                 continue;
             }
 
+            if (proof_mismatch || empty_response) && crate::sync::block_is_stale(pivot_header) {
+                break;
+            }
+
             if proof_mismatch && defer_mismatched_roots && remaining_start < remaining_end {
                 record_worker_feedback(peers, peer_id, outcome)?;
                 failed_batches += 1;
+                if crate::sync::block_is_stale(pivot_header) {
+                    break;
+                }
                 if remaining_start + 1 < remaining_end || rep_gen == rep_offsets[remaining_start] {
                     consecutive_stale_responses = consecutive_stale_responses.saturating_add(1);
                 }
                 if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
-                    for (idx, group) in groups.iter().enumerate() {
-                        if !completed[idx] && !deferred_stale[idx] {
-                            deferred_stale[idx] = true;
-                            for &acct in group.owners.accounts() {
-                                account_storage_roots.healed_accounts.insert(acct);
-                                account_storage_roots
-                                    .accounts_with_storage_root
-                                    .remove(&acct);
-                            }
-                            round_stats.accounts_deferred += group.owners.accounts().len() as u64;
-                        }
-                    }
+                    // Stop this round so the caller refreshes/heals the pivot without dumping
+                    // tens of thousands of untouched contracts into `healed_accounts`.
                     break;
                 }
                 if remaining_start + 1 < remaining_end && hash_end.is_none() {
@@ -3306,6 +3393,7 @@ async fn download_storage_ranges(
                         // Atomically transfer ownership from range-download to healing (P2-6 lazy skip).
                         for &acct in owners {
                             account_storage_roots.healed_accounts.insert(acct);
+                            account_storage_roots.incomplete_bulk_accounts.insert(acct);
                             account_storage_roots
                                 .accounts_with_storage_root
                                 .remove(&acct);
@@ -3329,6 +3417,9 @@ async fn download_storage_ranges(
             if account_storages.is_empty() && remaining_start < remaining_end {
                 record_worker_feedback(peers, peer_id, outcome)?;
                 failed_batches += 1;
+                if empty_response && crate::sync::block_is_stale(pivot_header) {
+                    break;
+                }
                 if empty_response && defer_mismatched_roots {
                     if remaining_start + 1 < remaining_end
                         || rep_gen == rep_offsets[remaining_start]
@@ -3336,19 +3427,8 @@ async fn download_storage_ranges(
                         consecutive_stale_responses = consecutive_stale_responses.saturating_add(1);
                     }
                     if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
-                        for (idx, group) in groups.iter().enumerate() {
-                            if !completed[idx] && !deferred_stale[idx] {
-                                deferred_stale[idx] = true;
-                                for &acct in group.owners.accounts() {
-                                    account_storage_roots.healed_accounts.insert(acct);
-                                    account_storage_roots
-                                        .accounts_with_storage_root
-                                        .remove(&acct);
-                                }
-                                round_stats.accounts_deferred +=
-                                    group.owners.accounts().len() as u64;
-                            }
-                        }
+                        // Pivot likely aged out on serving peers; exit round while keeping
+                        // untouched contracts in `accounts_with_storage_root` for the next pivot.
                         break;
                     }
                 }
@@ -3397,6 +3477,7 @@ async fn download_storage_ranges(
                             deferred_stale[remaining_start] = true;
                             for &acct in owners {
                                 account_storage_roots.healed_accounts.insert(acct);
+                                account_storage_roots.incomplete_bulk_accounts.insert(acct);
                                 account_storage_roots
                                     .accounts_with_storage_root
                                     .remove(&acct);
@@ -3767,7 +3848,7 @@ async fn download_storage_ranges(
         }
     }
 
-    Ok(round_stats)
+    Ok((round_stats, pruned_or_reused))
 }
 
 /// Requests state trie nodes at the given paths from an already-selected peer.

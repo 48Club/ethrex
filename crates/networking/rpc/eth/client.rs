@@ -224,7 +224,15 @@ async fn sync_status_settled(
     let canonical_head = latest.number;
     let head_hash = syncer.get_last_fcu_head();
     let at_forkchoice_head = latest.hash() == head_hash;
-    let head_state_on_disk = storage.has_state_root_memoized(latest.state_root)?;
+    let head_state_on_disk = if storage.is_snap_sync_active() {
+        false
+    } else {
+        match storage.has_state_root_memoized(latest.state_root) {
+            Ok(present) => present,
+            Err(ethrex_storage::error::StoreError::RLPDecode(_)) => false,
+            Err(err) => return Err(err.into()),
+        }
+    };
 
     // A node following the chain is polled at its head over and over: the forkchoice
     // target is the canonical head and its state is on disk, so every input is in memory

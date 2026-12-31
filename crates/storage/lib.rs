@@ -93,15 +93,15 @@ pub use backend::pure_rust_history::{
     validate_pure_rust_init_staging_readonly,
 };
 pub use backend::read_only::ReadOnlyBackend;
-#[cfg(feature = "rocksdb")]
-pub use backend::rocksdb::set_rocksdb_state_zstd_compression;
-pub use store::set_flatkeyvalue_disabled;
 #[cfg(feature = "ethrexdb")]
 pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
+#[cfg(feature = "rocksdb")]
+pub use backend::rocksdb::set_rocksdb_state_zstd_compression;
 pub use checkpoint_worker::{CheckpointPauseGuard, ExtendedBlockGuard};
 #[cfg(feature = "ethrexdb")]
 pub use ethrexdb;
 pub use layering::apply_prefix;
+pub use store::set_flatkeyvalue_disabled;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
     CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, CapacityReliefOutcome,
@@ -111,18 +111,19 @@ pub use store::{
     InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
     MAX_TRIE_NODE_RLP_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MigratingDbState, PersistStats,
     PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT,
-    RocksDbNativeLockGuard, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
-    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
-    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
-    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner,
-    acquire_rocksdb_native_lock_guard, code_cache_size_for, default_rocksdb_block_cache_size,
-    detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
-    flat_state_cache_budget_for, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
-    hash_key, host_memory_info, inspect_datadir_layout, inspect_db_identity_read_only,
-    inspect_db_schema_version_read_only, inspect_migrating_db_state,
-    inspect_rocksdb_identity_components_read_only, inspect_rocksdb_identity_ignoring_schema_file,
-    is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error, mentions_exact_lock_path,
-    mentions_lock_status_text, read_chain_id_from_db, read_datadir_regular_file_safe,
+    ResumedSnapTrieScan, RocksDbNativeLockGuard, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome,
+    StateView, StorageTrieDiskStatus, Store, StoreConfig, TrieReadContext, TryStateViewOutcome,
+    UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem, VerifiedAccountLookup,
+    VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem, VerifiedSlotLookup,
+    VerifiedStorageOwner, acquire_rocksdb_native_lock_guard, code_cache_size_for,
+    default_rocksdb_block_cache_size, detected_memory_limit_bytes, encode_code,
+    ethrexdb_flat_state_cache_budget_for, flat_state_cache_budget_for,
+    has_canonical_block_1_body_read_only, has_valid_db, hash_address, hash_key, host_memory_info,
+    inspect_datadir_layout, inspect_db_identity_read_only, inspect_db_schema_version_read_only,
+    inspect_migrating_db_state, inspect_rocksdb_identity_components_read_only,
+    inspect_rocksdb_identity_ignoring_schema_file, is_rocksdb_artifact_filename,
+    is_rocksdb_structural_remnant_error, mentions_exact_lock_path, mentions_lock_status_text,
+    read_chain_id_from_db, read_datadir_regular_file_safe,
     rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
     thread_trie_root_wait_us, try_read_chain_id_from_db, validate_rocksdb_genesis_header_read_only,
     validate_v2_reconcile_head_read_only, verify_datadir_child_no_symlink,

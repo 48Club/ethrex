@@ -9144,6 +9144,517 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
+    /// Returns `true` when `ACCOUNT_TRIE_NODES` already holds a populated non-genesis MPT account
+    /// trie (either with a non-genesis root node at `&[]` or, if interrupted mid-`heal_state_trie`
+    /// while `&[]` was invalidated, with populated top-level nibble subtrees).
+    pub fn has_non_genesis_account_trie(
+        &self,
+        genesis_state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(false);
+        }
+        let view = self.backend.begin_read()?;
+        match view.get(ACCOUNT_TRIE_NODES, &[])? {
+            Some(bytes) if !bytes.is_empty() && bytes.as_slice() != [RLP_NULL] => {
+                let root = ethrex_trie::Node::decode(&bytes)?
+                    .compute_hash(&NativeCrypto)
+                    .finalize(&NativeCrypto);
+                Ok(root != EMPTY_TRIE_HASH && root != genesis_state_root)
+            }
+            _ => {
+                let mut non_empty_children = 0usize;
+                for nibble in 0u8..16u8 {
+                    if view
+                        .get(ACCOUNT_TRIE_NODES, &[nibble])?
+                        .is_some_and(|v| !v.is_empty())
+                    {
+                        non_empty_children += 1;
+                    }
+                }
+                Ok(non_empty_children >= 8)
+            }
+        }
+    }
+
+    /// Classifies persisted `STORAGE_TRIE_NODES` state for a batch of `(account_hash, expected_root)`
+    /// contracts in parallel using a single shared [`StorageReadView`].
+    pub fn classify_storage_trie_status_batch(
+        &self,
+        candidates: &[(H256, H256)],
+    ) -> Result<Vec<StorageTrieDiskStatus>, StoreError> {
+        use rayon::prelude::*;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = self.backend.begin_read()?;
+        candidates
+            .par_iter()
+            .map(|&(account_hash, expected_root)| {
+                classify_single_storage_trie_status(view.as_ref(), account_hash, expected_root)
+            })
+            .collect()
+    }
+
+    /// Fast batched point-lookup check returning `true` for each `(account_hash, expected_root)`
+    /// whose 66-byte storage trie root key in `STORAGE_TRIE_NODES` already exists and hashes to
+    /// `expected_root` (zero `prefix_iterator` allocations on misses).
+    pub fn filter_complete_storage_roots_batch(
+        &self,
+        candidates: &[(H256, H256)],
+    ) -> Result<Vec<bool>, StoreError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = self.backend.begin_read()?;
+        let prefixes: Vec<[u8; 66]> = candidates
+            .iter()
+            .map(|&(acct, _)| storage_trie_prefix(acct))
+            .collect();
+        let key_refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_slice()).collect();
+        let mut matched = vec![false; candidates.len()];
+        let mut first_err: Option<StoreError> = None;
+        view.multi_get_pinned_with(STORAGE_TRIE_NODES, &key_refs, &mut |idx, item_res| {
+            match item_res {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    let Some(&(_, expected_root)) = candidates.get(idx) else {
+                        return;
+                    };
+                    match ethrex_trie::Node::decode(bytes) {
+                        Ok(node) => {
+                            let actual = node.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+                            if actual == expected_root
+                                && let Some(slot) = matched.get_mut(idx)
+                            {
+                                *slot = true;
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(StoreError::from(e));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(matched)
+    }
+
+    /// Walks a verified MPT `state_root` in `ACCOUNT_TRIE_NODES` in 256-way parallel using
+    /// per-shard sequential `prefix_iterator` streaming, classifying every contract's persisted
+    /// `STORAGE_TRIE_NODES` state (`CompleteRootMatch` vs `EmptyOnDisk` vs `PartialOrMismatched`)
+    /// and collecting any missing `code_hash`es absent from `ACCOUNT_CODE_METADATA`.
+    pub fn scan_resumed_snap_trie_state(
+        &self,
+        state_root: H256,
+    ) -> Result<ResumedSnapTrieScan, StoreError> {
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_trie::{Node, NodeHash, NodeRef};
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+
+        if state_root == EMPTY_TRIE_HASH {
+            return Ok(ResumedSnapTrieScan::default());
+        }
+
+        let view = self.backend.begin_read()?;
+        let mut out = ResumedSnapTrieScan::default();
+        let mut top_missing_codes: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
+
+        let resolve_direct = |path: &Nibbles, node_ref: &NodeRef| -> Result<Node, StoreError> {
+            match node_ref {
+                NodeRef::Node(arc, _) => Ok((**arc).clone()),
+                NodeRef::Hash(hash @ NodeHash::Inline(_)) => Ok(Node::decode(hash.as_ref())?),
+                NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+                    let Some(rlp) = view
+                        .get(ACCOUNT_TRIE_NODES, path.as_ref())?
+                        .filter(|b| !b.is_empty())
+                    else {
+                        return Err(StoreError::Custom(format!(
+                            "missing top-level account trie node at depth {}",
+                            path.len()
+                        )));
+                    };
+                    let node = Node::decode(&rlp)?;
+                    if node.compute_hash(&NativeCrypto) != *hash {
+                        return Err(StoreError::Custom(format!(
+                            "hash mismatch on top-level account trie node at depth {}",
+                            path.len()
+                        )));
+                    }
+                    Ok(node)
+                }
+            }
+        };
+
+        let mut frontier: Vec<(Nibbles, NodeRef)> = vec![(
+            Nibbles::default(),
+            NodeRef::Hash(NodeHash::Hashed(state_root)),
+        )];
+        let mut subtrees: Vec<(Nibbles, NodeRef)> = Vec::with_capacity(256);
+
+        while let Some((path, node_ref)) = frontier.pop() {
+            if path.len() >= 2 {
+                subtrees.push((path, node_ref));
+                continue;
+            }
+            let node = resolve_direct(&path, &node_ref)?;
+            match node {
+                Node::Branch(branch) => {
+                    for (choice, child) in branch.choices.iter().enumerate().rev() {
+                        if child.is_valid() {
+                            frontier.push((path.append_new(choice as u8), child.clone()));
+                        }
+                    }
+                }
+                Node::Extension(ext) => {
+                    frontier.push((path.concat(&ext.prefix), ext.child));
+                }
+                Node::Leaf(leaf) => {
+                    let full_path = path.concat(&leaf.partial);
+                    let account_hash = H256::from_slice(&full_path.to_bytes());
+                    let acct = AccountState::decode(&leaf.value)?;
+                    out.total_accounts += 1;
+                    if acct.code_hash != *EMPTY_KECCAK_HASH
+                        && view
+                            .get(ACCOUNT_CODE_METADATA, acct.code_hash.as_bytes())?
+                            .is_none()
+                    {
+                        top_missing_codes.insert(acct.code_hash);
+                    }
+                    if acct.storage_root != EMPTY_TRIE_HASH {
+                        match classify_single_storage_trie_status(
+                            view.as_ref(),
+                            account_hash,
+                            acct.storage_root,
+                        )? {
+                            StorageTrieDiskStatus::CompleteRootMatch => {
+                                out.verified_contracts_count += 1;
+                            }
+                            StorageTrieDiskStatus::EmptyOnDisk => {
+                                out.empty_on_disk_contracts
+                                    .push((account_hash, acct.storage_root));
+                            }
+                            StorageTrieDiskStatus::PartialOrMismatched => {
+                                out.partial_or_mismatched_contracts.push(account_hash);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_subtrees = subtrees.len();
+        let completed_shards = AtomicUsize::new(0);
+        let live_accounts = AtomicU64::new(out.total_accounts);
+        let live_verified = AtomicU64::new(out.verified_contracts_count);
+        let live_empty = AtomicU64::new(out.empty_on_disk_contracts.len() as u64);
+        let live_partial = AtomicU64::new(out.partial_or_mismatched_contracts.len() as u64);
+
+        struct ShardScanResult {
+            accounts: u64,
+            verified_contracts: u64,
+            empty_contracts: Vec<(H256, H256)>,
+            partial_contracts: Vec<H256>,
+            missing_codes: Vec<H256>,
+        }
+
+        let shard_results: Result<Vec<ShardScanResult>, StoreError> = subtrees
+            .into_par_iter()
+            .map(|(root_path, root_ref)| -> Result<ShardScanResult, StoreError> {
+                let shard_prefix: Vec<u8> = root_path.as_ref().to_vec();
+                let mut seq_iter = view.prefix_iterator(ACCOUNT_TRIE_NODES, &shard_prefix)?;
+                let mut peeked: Option<(Box<[u8]>, Box<[u8]>)> = None;
+
+                let mut res = ShardScanResult {
+                    accounts: 0,
+                    verified_contracts: 0,
+                    empty_contracts: Vec::new(),
+                    partial_contracts: Vec::new(),
+                    missing_codes: Vec::new(),
+                };
+                let mut seen_codes: rustc_hash::FxHashSet<H256> =
+                    rustc_hash::FxHashSet::default();
+                let mut code_check_batch: Vec<H256> = Vec::with_capacity(512);
+                let mut contract_batch: Vec<(H256, H256)> = Vec::with_capacity(512);
+
+                let flush_code_batch =
+                    |batch: &mut Vec<H256>, missing_out: &mut Vec<H256>| -> Result<(), StoreError> {
+                        if batch.is_empty() {
+                            return Ok(());
+                        }
+                        let key_refs: Vec<&[u8]> =
+                            batch.iter().map(|h| h.as_bytes()).collect();
+                        let mut present = vec![false; batch.len()];
+                        let mut first_err: Option<StoreError> = None;
+                        view.multi_get_pinned_with(
+                            ACCOUNT_CODE_METADATA,
+                            &key_refs,
+                            &mut |idx, item_res| match item_res {
+                                Ok(Some(bytes)) if !bytes.is_empty() => {
+                                    if let Some(slot) = present.get_mut(idx) {
+                                        *slot = true;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            },
+                        );
+                        if let Some(e) = first_err {
+                            return Err(e);
+                        }
+                        for (idx, hash) in batch.drain(..).enumerate() {
+                            if !present.get(idx).copied().unwrap_or(false) {
+                                missing_out.push(hash);
+                            }
+                        }
+                        Ok(())
+                    };
+
+                let flush_contract_batch = |batch: &mut Vec<(H256, H256)>,
+                                            verified_out: &mut u64,
+                                            empty_out: &mut Vec<(H256, H256)>,
+                                            partial_out: &mut Vec<H256>|
+                 -> Result<(), StoreError> {
+                    if batch.is_empty() {
+                        return Ok(());
+                    }
+                    let prefixes: Vec<[u8; 66]> = batch
+                        .iter()
+                        .map(|(acct, _)| storage_trie_prefix(*acct))
+                        .collect();
+                    let key_refs: Vec<&[u8]> = prefixes.iter().map(|p| p.as_slice()).collect();
+                    // 0 = absent/empty root row, 1 = root matches expected, 2 = root present but mismatched
+                    let mut root_states = vec![0u8; batch.len()];
+                    let mut first_err: Option<StoreError> = None;
+                    view.multi_get_pinned_with(
+                        STORAGE_TRIE_NODES,
+                        &key_refs,
+                        &mut |idx, item_res| match item_res {
+                            Ok(Some(bytes)) if !bytes.is_empty() => {
+                                let Some(&(_, expected_root)) = batch.get(idx) else {
+                                    return;
+                                };
+                                match Node::decode(bytes) {
+                                    Ok(node) => {
+                                        let actual = node
+                                            .compute_hash(&NativeCrypto)
+                                            .finalize(&NativeCrypto);
+                                        if let Some(slot) = root_states.get_mut(idx) {
+                                            *slot = if actual == expected_root { 1 } else { 2 };
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(StoreError::from(e));
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        },
+                    );
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
+                    for (idx, (acct, expected_root)) in batch.drain(..).enumerate() {
+                        match root_states.get(idx).copied().unwrap_or(0) {
+                            1 => {
+                                *verified_out += 1;
+                            }
+                            2 => {
+                                partial_out.push(acct);
+                            }
+                            _ => {
+                                let prefix = &prefixes[idx];
+                                if has_any_storage_trie_node(view.as_ref(), prefix)? {
+                                    partial_out.push(acct);
+                                } else {
+                                    empty_out.push((acct, expected_root));
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                let mut stack: Vec<(Nibbles, NodeRef)> = vec![(root_path, root_ref)];
+                while let Some((path, node_ref)) = stack.pop() {
+                    let node = match &node_ref {
+                        NodeRef::Node(arc, _) => (**arc).clone(),
+                        NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
+                            Node::decode(hash.as_ref())?
+                        }
+                        NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+                            let target = path.as_ref();
+                            let mut found_bytes: Option<Box<[u8]>> = None;
+                            for step in 0..=32usize {
+                                if peeked.is_none() {
+                                    peeked = match seq_iter.next() {
+                                        Some(Ok(kv)) => Some(kv),
+                                        Some(Err(e)) => return Err(e),
+                                        None => None,
+                                    };
+                                }
+                                let Some((k, _)) = &peeked else {
+                                    break;
+                                };
+                                if !k.starts_with(&shard_prefix) {
+                                    break;
+                                }
+                                match k.as_ref().cmp(target) {
+                                    std::cmp::Ordering::Equal => {
+                                        if let Some((_, v)) = peeked.take() {
+                                            found_bytes = Some(v);
+                                        }
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Greater => {
+                                        found_bytes = view
+                                            .get(ACCOUNT_TRIE_NODES, target)?
+                                            .map(Vec::into_boxed_slice);
+                                        break;
+                                    }
+                                    std::cmp::Ordering::Less => {
+                                        peeked = None;
+                                        if step == 32 {
+                                            seq_iter =
+                                                view.prefix_iterator(ACCOUNT_TRIE_NODES, target)?;
+                                        }
+                                    }
+                                }
+                            }
+                            let Some(rlp) = found_bytes.filter(|b| !b.is_empty()) else {
+                                return Err(StoreError::Custom(format!(
+                                    "missing account trie node during resume scan at depth {}",
+                                    path.len()
+                                )));
+                            };
+                            let decoded = Node::decode(&rlp)?;
+                            if decoded.compute_hash(&NativeCrypto) != *hash {
+                                return Err(StoreError::Custom(format!(
+                                    "account trie node hash mismatch during resume scan at depth {}",
+                                    path.len()
+                                )));
+                            }
+                            decoded
+                        }
+                    };
+
+                    match node {
+                        Node::Branch(branch) => {
+                            for (choice, child) in branch.choices.iter().enumerate().rev() {
+                                if child.is_valid() {
+                                    stack.push((path.append_new(choice as u8), child.clone()));
+                                }
+                            }
+                        }
+                        Node::Extension(ext) => {
+                            stack.push((path.concat(&ext.prefix), ext.child));
+                        }
+                        Node::Leaf(leaf) => {
+                            let full_path = path.concat(&leaf.partial);
+                            let account_hash = H256::from_slice(&full_path.to_bytes());
+                            let acct = AccountState::decode(&leaf.value)?;
+                            res.accounts += 1;
+                            if acct.code_hash != *EMPTY_KECCAK_HASH
+                                && seen_codes.insert(acct.code_hash)
+                            {
+                                if seen_codes.len() > 262_144 {
+                                    seen_codes.clear();
+                                    seen_codes.insert(acct.code_hash);
+                                }
+                                code_check_batch.push(acct.code_hash);
+                                if code_check_batch.len() >= 512 {
+                                    flush_code_batch(
+                                        &mut code_check_batch,
+                                        &mut res.missing_codes,
+                                    )?;
+                                }
+                            }
+                            if acct.storage_root != EMPTY_TRIE_HASH {
+                                contract_batch.push((account_hash, acct.storage_root));
+                                if contract_batch.len() >= 512 {
+                                    flush_contract_batch(
+                                        &mut contract_batch,
+                                        &mut res.verified_contracts,
+                                        &mut res.empty_contracts,
+                                        &mut res.partial_contracts,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                flush_code_batch(&mut code_check_batch, &mut res.missing_codes)?;
+                flush_contract_batch(
+                    &mut contract_batch,
+                    &mut res.verified_contracts,
+                    &mut res.empty_contracts,
+                    &mut res.partial_contracts,
+                )?;
+
+                let done = completed_shards.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                let total_acc =
+                    live_accounts.fetch_add(res.accounts, AtomicOrdering::Relaxed) + res.accounts;
+                let total_ver = live_verified
+                    .fetch_add(res.verified_contracts, AtomicOrdering::Relaxed)
+                    + res.verified_contracts;
+                let total_emp = live_empty
+                    .fetch_add(res.empty_contracts.len() as u64, AtomicOrdering::Relaxed)
+                    + res.empty_contracts.len() as u64;
+                let total_par = live_partial
+                    .fetch_add(res.partial_contracts.len() as u64, AtomicOrdering::Relaxed)
+                    + res.partial_contracts.len() as u64;
+                if done.is_multiple_of(16) || done == total_subtrees {
+                    tracing::info!(
+                        completed_shards = done,
+                        total_shards = total_subtrees,
+                        accounts_scanned = total_acc,
+                        verified_contracts = total_ver,
+                        empty_storage_contracts = total_emp,
+                        partial_heal_contracts = total_par,
+                        "RocksDB snap/1 resume scan progress"
+                    );
+                }
+                Ok(res)
+            })
+            .collect();
+
+        for shard in shard_results? {
+            out.total_accounts += shard.accounts;
+            out.verified_contracts_count += shard.verified_contracts;
+            out.empty_on_disk_contracts.extend(shard.empty_contracts);
+            out.partial_or_mismatched_contracts
+                .extend(shard.partial_contracts);
+            for code_hash in shard.missing_codes {
+                top_missing_codes.insert(code_hash);
+            }
+        }
+        out.missing_code_hashes = top_missing_codes.into_iter().collect();
+        Ok(out)
+    }
+
     /// CAUTION: This method writes directly to the underlying database, bypassing any caching layer.
     /// For updating the state after block execution, use [`Self::store_block_updates`].
     pub async fn write_account_code_batch(
@@ -21090,6 +21601,14 @@ impl Store {
     /// there is durable, so a missing header is real corruption and must surface.
     async fn anchor_to_durable_head(&self, latest: BlockNumber) -> Result<(), StoreError> {
         let marker = self.read_flushed_upto_opt()?;
+        let has_snap_checkpoint = self
+            .backend
+            .begin_read()?
+            .get(
+                SNAP_STATE,
+                &snap_state_key(SnapStateIndex::HeaderDownloadCheckpoint),
+            )?
+            .is_some();
         let start = match marker {
             Some(flushed) => flushed.min(latest),
             None => latest,
@@ -21102,8 +21621,10 @@ impl Store {
                     // On deferred-persistence DBs (`marker.is_some()`), a Snap-persisted header
                     // can exist on disk while its replacement body was still buffered and lost on
                     // crash; require durable body presence above genesis so startup state
-                    // regeneration never selects a header-only unreplayable head.
-                    if marker.is_some() && head > 0 {
+                    // regeneration never selects a header-only unreplayable head — EXCEPT while an
+                    // incomplete SnapSync checkpoint is active (where `head` may be a headers-only
+                    // consensus anchor such as BSC's Parlia 2-epoch SnapSync anchor).
+                    if marker.is_some() && !has_snap_checkpoint && head > 0 {
                         let hash_key = header.hash().encode_to_vec();
                         let has_body =
                             self.backend
@@ -21124,11 +21645,24 @@ impl Store {
                 None if marker.is_none() => return Err(StoreError::MissingLatestBlockNumber),
                 None if head == 0 => return Err(StoreError::MissingLatestBlockNumber),
                 None => {
-                    warn!(
-                        "durable head {head}: canonical hash has no on-disk header \
-                         (reorg inside flush window); rewinding"
-                    );
-                    head -= 1;
+                    let prev_canonical_exists = head > 1
+                        && self
+                            .backend
+                            .begin_read()?
+                            .get(CANONICAL_BLOCK_HASHES, &(head - 1).to_le_bytes())?
+                            .is_some();
+                    if !prev_canonical_exists && head > 1 {
+                        warn!(
+                            "durable head {head}: fell below pruned canonical history window; clamping to genesis #0"
+                        );
+                        head = 0;
+                    } else {
+                        warn!(
+                            "durable head {head}: canonical hash has no on-disk header \
+                             (reorg inside flush window); rewinding"
+                        );
+                        head -= 1;
+                    }
                 }
             }
         };
@@ -21841,6 +22375,78 @@ impl PendingTrieRoots {
         #[cfg(test)]
         self.waiting_threads.fetch_sub(1, Ordering::Release);
         Ok(started.map(|s| s.elapsed()))
+    }
+}
+
+/// Classification of a contract's persisted MPT storage nodes in `STORAGE_TRIE_NODES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageTrieDiskStatus {
+    /// Root node at `(account_hash, [])` exists and hashes to the expected `storage_root`.
+    CompleteRootMatch,
+    /// Zero non-empty nodes exist in `STORAGE_TRIE_NODES` under `storage_trie_prefix(account_hash)`.
+    EmptyOnDisk,
+    /// At least one node exists under `storage_trie_prefix(account_hash)`, but the root node
+    /// is absent or hashes to a different root (partial intervals or dirty from an earlier pivot).
+    PartialOrMismatched,
+}
+
+/// Reconstructed worklist produced by scanning a healed RocksDB `ACCOUNT_TRIE_NODES` +
+/// `STORAGE_TRIE_NODES` + `ACCOUNT_CODE_METADATA` snapshot when resuming `snap/1` sync.
+#[derive(Debug, Default)]
+pub struct ResumedSnapTrieScan {
+    pub total_accounts: u64,
+    pub verified_contracts_count: u64,
+    pub empty_on_disk_contracts: Vec<(H256, H256)>,
+    pub partial_or_mismatched_contracts: Vec<H256>,
+    pub missing_code_hashes: Vec<H256>,
+}
+
+fn has_any_storage_trie_node(
+    view: &dyn StorageReadView,
+    prefix: &[u8; 66],
+) -> Result<bool, StoreError> {
+    let iter = view.prefix_iterator(STORAGE_TRIE_NODES, prefix)?;
+    for row in iter {
+        let (k, v) = row?;
+        if !k.starts_with(prefix) {
+            return Ok(false);
+        }
+        if !v.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn classify_single_storage_trie_status(
+    view: &dyn StorageReadView,
+    account_hash: H256,
+    expected_root: H256,
+) -> Result<StorageTrieDiskStatus, StoreError> {
+    let prefix = storage_trie_prefix(account_hash);
+    let mut root_outcome: Option<Result<StorageTrieDiskStatus, StoreError>> = None;
+    let found = view.get_pinned_no_cache_with(STORAGE_TRIE_NODES, &prefix, &mut |rlp| {
+        if !rlp.is_empty() {
+            root_outcome = Some(match ethrex_trie::Node::decode(rlp) {
+                Ok(node) => {
+                    let actual = node.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+                    Ok(if actual == expected_root {
+                        StorageTrieDiskStatus::CompleteRootMatch
+                    } else {
+                        StorageTrieDiskStatus::PartialOrMismatched
+                    })
+                }
+                Err(e) => Err(StoreError::from(e)),
+            });
+        }
+    })?;
+    if found && let Some(res) = root_outcome {
+        return res;
+    }
+    if has_any_storage_trie_node(view, &prefix)? {
+        Ok(StorageTrieDiskStatus::PartialOrMismatched)
+    } else {
+        Ok(StorageTrieDiskStatus::EmptyOnDisk)
     }
 }
 
@@ -31638,6 +32244,12 @@ pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u
         Some(bytes) => Some(decode_block_number(bytes)?),
         None => None,
     };
+    let has_snap_checkpoint = view
+        .get(
+            SNAP_STATE,
+            &snap_state_key(SnapStateIndex::HeaderDownloadCheckpoint),
+        )?
+        .is_some();
     let recovered_head = if let Some(latest) = existing_latest {
         let mut head = match marker {
             Some(flushed) => flushed.min(latest),
@@ -31660,7 +32272,7 @@ pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u
             };
             match resolved {
                 Some(canon_hash) => {
-                    if marker.is_some() && head > 0 {
+                    if marker.is_some() && !has_snap_checkpoint && head > 0 {
                         let hash_key = canon_hash.encode_to_vec();
                         let has_body = view.get(BODIES, &hash_key)?.is_some();
                         if !has_body {
@@ -31674,7 +32286,15 @@ pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u
                     return Err(StoreError::MissingLatestBlockNumber);
                 }
                 None => {
-                    head -= 1;
+                    if head > 1
+                        && view
+                            .get(CANONICAL_BLOCK_HASHES, &(head - 1).to_le_bytes())?
+                            .is_none()
+                    {
+                        head = 0;
+                    } else {
+                        head -= 1;
+                    }
                 }
             }
         }
@@ -49715,5 +50335,162 @@ mod durable_head_tests {
             store.take_pending_pivot_manifest(),
             Some((42, H256::from_low_u64_be(1), H256::from_low_u64_be(2)))
         );
+    }
+
+    #[tokio::test]
+    async fn scan_resumed_snap_trie_state_classifies_storage_and_missing_codes() {
+        use ethrex_common::{U256, constants::EMPTY_KECCAK_HASH, types::Code};
+        use ethrex_rlp::encode::RLPEncode;
+
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+
+        // Build 3 storage tries:
+        // 1) complete_acct: full storage trie persisted to STORAGE_TRIE_NODES
+        // 2) partial_acct: internal/leaf node persisted, root deleted (simulating interrupted heal)
+        // 3) empty_disk_acct: non-empty storage_root in AccountState, 0 nodes in STORAGE_TRIE_NODES
+        let mut complete_acc_bytes = [0u8; 32];
+        complete_acc_bytes[0] = 0x12;
+        complete_acc_bytes[31] = 0x01;
+        let complete_acct = H256(complete_acc_bytes);
+
+        let mut partial_acc_bytes = [0u8; 32];
+        partial_acc_bytes[0] = 0x12;
+        partial_acc_bytes[31] = 0x02;
+        let partial_acct = H256(partial_acc_bytes);
+
+        let mut empty_acc_bytes = [0u8; 32];
+        empty_acc_bytes[0] = 0xab;
+        empty_acc_bytes[31] = 0x03;
+        let empty_disk_acct = H256(empty_acc_bytes);
+
+        let mut eoa_bytes = [0u8; 32];
+        eoa_bytes[0] = 0xfe;
+        eoa_bytes[31] = 0x04;
+        let eoa_acct = H256(eoa_bytes);
+
+        let mut s_trie_complete = store
+            .open_direct_storage_trie(complete_acct, EMPTY_TRIE_HASH)
+            .expect("open complete storage trie");
+        s_trie_complete
+            .insert(
+                H256::from_low_u64_be(1).0.to_vec(),
+                U256::from(77u64).encode_to_vec(),
+            )
+            .expect("insert slot");
+        let complete_sroot = s_trie_complete
+            .hash(&NativeCrypto)
+            .expect("commit complete");
+
+        let mut s_trie_partial = store
+            .open_direct_storage_trie(partial_acct, EMPTY_TRIE_HASH)
+            .expect("open partial storage trie");
+        s_trie_partial
+            .insert(
+                H256::from_low_u64_be(1).0.to_vec(),
+                U256::from(88u64).encode_to_vec(),
+            )
+            .expect("insert slot 1");
+        s_trie_partial
+            .insert(
+                H256::from_low_u64_be(2).0.to_vec(),
+                U256::from(99u64).encode_to_vec(),
+            )
+            .expect("insert slot 2");
+        let partial_sroot = s_trie_partial.hash(&NativeCrypto).expect("commit partial");
+        // Invalidate root row of `partial_acct` while keeping deeper child nodes on disk.
+        store
+            .write_storage_trie_nodes_batch(vec![(
+                partial_acct,
+                vec![(Nibbles::default(), vec![])],
+            )])
+            .await
+            .expect("invalidate partial root");
+
+        let present_code = Code::from_bytecode(
+            bytes::Bytes::from_static(&[0x60, 0x00, 0x56]),
+            &NativeCrypto,
+        );
+        let present_code_hash = present_code.hash;
+        store
+            .write_account_code_batch(vec![(present_code_hash, present_code)])
+            .await
+            .expect("write present code");
+        let missing_code_hash = H256::repeat_byte(0x77);
+
+        let mut a_trie = store
+            .open_direct_state_trie(EMPTY_TRIE_HASH)
+            .expect("open account trie");
+        a_trie
+            .insert(
+                complete_acct.0.to_vec(),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::zero(),
+                    storage_root: complete_sroot,
+                    code_hash: present_code_hash,
+                }
+                .encode_to_vec(),
+            )
+            .expect("insert complete_acct");
+        a_trie
+            .insert(
+                partial_acct.0.to_vec(),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::zero(),
+                    storage_root: partial_sroot,
+                    code_hash: missing_code_hash,
+                }
+                .encode_to_vec(),
+            )
+            .expect("insert partial_acct");
+        a_trie
+            .insert(
+                empty_disk_acct.0.to_vec(),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::zero(),
+                    storage_root: complete_sroot,
+                    code_hash: missing_code_hash,
+                }
+                .encode_to_vec(),
+            )
+            .expect("insert empty_disk_acct");
+        a_trie
+            .insert(
+                eoa_acct.0.to_vec(),
+                AccountState {
+                    nonce: 5,
+                    balance: U256::from(1000u64),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                }
+                .encode_to_vec(),
+            )
+            .expect("insert eoa");
+        let state_root = a_trie.hash(&NativeCrypto).expect("commit state trie");
+
+        assert!(
+            store
+                .has_non_genesis_account_trie(H256::repeat_byte(0xaa))
+                .expect("check non-genesis")
+        );
+        assert!(
+            !store
+                .has_non_genesis_account_trie(state_root)
+                .expect("matching genesis root returns false")
+        );
+
+        let scan = store
+            .scan_resumed_snap_trie_state(state_root)
+            .expect("scan resumed state");
+        assert_eq!(scan.total_accounts, 4);
+        assert_eq!(scan.verified_contracts_count, 1);
+        assert_eq!(
+            scan.empty_on_disk_contracts,
+            vec![(empty_disk_acct, complete_sroot)]
+        );
+        assert_eq!(scan.partial_or_mismatched_contracts, vec![partial_acct]);
+        assert_eq!(scan.missing_code_hashes, vec![missing_code_hash]);
     }
 }
