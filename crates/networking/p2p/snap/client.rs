@@ -3152,6 +3152,12 @@ async fn download_storage_ranges(
         if has_intervals
             && let Some(owner) = interval_owner(account_storage_roots, group.owners.accounts())
         {
+            // Defense-in-depth: split-interval groups may have had their root/boundary nodes
+            // cleared by an earlier `RangeBoundaries::stage`; keep every owner tracked for
+            // `StorageHealer` so an empty trailing interval can never falsely mark it verified.
+            account_storage_roots
+                .healed_accounts
+                .extend(group.owners.accounts().iter().copied());
             let intervals = &account_storage_roots.accounts_with_storage_root[&owner].1;
             if let Some(start) = bulk_chunk_start.take() {
                 tasks_queue_not_started.push_back(StorageTask {

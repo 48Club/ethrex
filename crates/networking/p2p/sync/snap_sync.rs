@@ -3155,6 +3155,10 @@ async fn sequential_snap(
         on_invalidated,
     )
     .await?;
+    // Ensure Full -> Snap recovery escalation can never misfire RocksDB resume against an
+    // arbitrarily old or damaged canonical account trie.
+    let _ = store.set_rocksdb_account_trie_ready(false);
+    let _ = std::fs::remove_file(crate::utils::get_rocksdb_account_trie_building_marker(datadir));
     // Recovery committed and kept the offer, so dropping it withdraws nothing.
     drop(snap2_offer);
     // Synced EthrexDB nodes withhold snap capabilities during normal operation; rotate existing
@@ -3235,6 +3239,7 @@ async fn sequential_snap(
     // retired inside `forkchoice_update_from_snap_locked_with_callback`, and in-memory recovery
     // flags were cleared in its cancellation-safe commit callback. Clean up any remaining
     // auxiliary `SNAP_STATE` rows on a best-effort basis without failing publication.
+    let _ = std::fs::remove_file(crate::utils::get_rocksdb_account_trie_building_marker(datadir));
     if let Err(err) = store.clear_snap_state().await {
         warn!("Post-snap clear_snap_state maintenance failed (pivot already published): {err}");
     }
@@ -6445,6 +6450,7 @@ async fn snap1_download_and_heal(
         && snapshots_empty
         && temp_accounts_absent
         && building_marker_absent
+        && state_store.is_rocksdb_account_trie_ready()?
         && state_store
             .get_header_download_checkpoint()
             .await?
@@ -7340,9 +7346,11 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
 
     let mut dispatched = Vec::with_capacity(bulk_wave.len());
     for (acc, sroot) in bulk_wave {
-        storage_accounts.healed_accounts.remove(&acc);
-        storage_accounts.incomplete_bulk_accounts.remove(&acc);
         let resume_intervals = saved_intervals.remove(&acc).unwrap_or_default();
+        if resume_intervals.is_empty() {
+            storage_accounts.healed_accounts.remove(&acc);
+        }
+        storage_accounts.incomplete_bulk_accounts.remove(&acc);
         storage_accounts
             .accounts_with_storage_root
             .insert(acc, (Some(sroot), resume_intervals));
@@ -10526,6 +10534,7 @@ async fn insert_accounts(
                     }
                 }
             });
+        let _ = store.set_rocksdb_account_trie_ready(false);
         let _ = std::fs::write(&building_marker, b"1");
         let root = trie_from_sorted_accounts_wrap(trie.db(), &mut entries)
             .map_err(SyncError::TrieGenerationError)?;
@@ -10551,6 +10560,7 @@ async fn insert_accounts(
                     "failed to remove rocksdb temp accounts dir: {e}"
                 )))
             })?;
+            store.set_rocksdb_account_trie_ready(true)?;
             let _ = std::fs::remove_file(&building_marker);
         }
         Ok(root)

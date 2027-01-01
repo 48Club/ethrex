@@ -510,7 +510,7 @@ impl CallBundleRequest {
         }
         if let Some(ext) = &context.blockchain.options.chain_extension {
             ext.apply_block_overrides(&mut header, true, explicit_prev_randao)
-                .map_err(RpcErr::InvalidParams)?;
+                .map_err(|e| RpcErr::ServerError(e.to_string()))?;
         }
         // The execution slot comes before the replayed block is read and the raw bundle
         // transactions are cloned, so requests waiting for one hold neither in memory.

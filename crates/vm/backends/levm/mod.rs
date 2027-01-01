@@ -24175,6 +24175,14 @@ impl LEVM {
         let beacon_root = block_header.parent_beacon_block_root.ok_or_else(|| {
             EvmError::Header("parent_beacon_block_root field is missing".to_string())
         })?;
+        if beacon_root.is_zero()
+            && db
+                .custom_precompiles
+                .as_ref()
+                .is_some_and(|c| c.skip_zero_beacon_root_call())
+        {
+            return Ok(());
+        }
 
         if native_system_contracts::store_beacon_root(block_header, beacon_root, db, vm_type)? {
             return Ok(());

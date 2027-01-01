@@ -840,6 +840,20 @@ fn trace_block_prestate_isolated(
         if cancel.is_some_and(|cancelled| cancelled()) {
             return Err(EvmError::Custom("execution cancelled".to_string()));
         }
+        if custom_precompiles.is_some() {
+            let mut prep_vm = new_evm(blockchain_type, state.clone())?;
+            prep_vm.db.custom_precompiles.clone_from(&custom_precompiles);
+            let changed = prep_vm.prepare_replay_tx(&block.header, tx)?;
+            let prep_updates = if changed {
+                prep_vm.get_state_transitions()?
+            } else {
+                Vec::new()
+            };
+            drop(prep_vm);
+            if !prep_updates.is_empty() {
+                state.extend(prep_updates);
+            }
+        }
         let mut vm = new_evm(blockchain_type, state.clone())?;
         vm.db.custom_precompiles.clone_from(&custom_precompiles);
         let trace =

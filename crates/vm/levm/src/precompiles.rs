@@ -475,6 +475,26 @@ pub trait CustomPrecompiles: Send + Sync {
         false
     }
 
+    /// Whether EIP-4788 `BEACON_ROOTS_ADDRESS` system calls must be skipped when
+    /// `header.parent_beacon_block_root == Some(H256::zero())` (matches `go-bsc` Parlia Bohr+).
+    fn skip_zero_beacon_root_call(&self) -> bool {
+        false
+    }
+
+    /// Optional pre-transaction hook invoked during historical block replay / `debug_trace*`
+    /// immediately before transaction `tx` (from `sender`) executes on `header` (e.g. on BSC,
+    /// sweeping accumulated `SYSTEM_ADDRESS` user fees to `header.coinbase` before the first
+    /// Parlia system transaction).
+    fn on_before_replay_tx(
+        &self,
+        _db: &mut crate::db::gen_db::GeneralizedDatabase,
+        _header: &ethrex_common::types::BlockHeader,
+        _tx: &ethrex_common::types::Transaction,
+        _sender: Address,
+    ) -> Result<(), VMError> {
+        Ok(())
+    }
+
     /// Execute a stateless custom or fork-overridden precompile. Returning `None` delegates to
     /// standard Ethereum `execute_precompile`.
     fn execute(

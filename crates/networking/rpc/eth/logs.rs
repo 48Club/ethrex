@@ -271,23 +271,27 @@ impl RpcHandler for LogsFilter {
                 // straight into its own type below.
                 let param = serde_json::from_str::<HashMap<String, Box<RawValue>>>(param.get())
                     .map_err(|_| RpcErr::BadParams("Param is not a object".to_owned()))?;
-                let from_block = param
+                let from_block_raw = param
                     .get("fromBlock")
+                    .filter(|v| v.get().trim() != "null");
+                let to_block_raw = param.get("toBlock").filter(|v| v.get().trim() != "null");
+                let from_block = from_block_raw
                     .map(|block_number| BlockIdentifier::parse_param(block_number, 0))
                     .transpose()?
                     .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
-                let to_block = param
-                    .get("toBlock")
+                let to_block = to_block_raw
                     .map(|block_number| BlockIdentifier::parse_param(block_number, 0))
                     .transpose()?
                     .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
                 let address_filters = param
                     .get("address")
+                    .filter(|v| v.get().trim() != "null")
                     .map(|address| parse_address_filter(address.get()))
                     .transpose()?
                     .flatten();
                 let block_hash = param
                     .get("blockHash")
+                    .filter(|v| v.get().trim() != "null")
                     .map(
                         |block_hash| match serde_json::from_str::<H256>(block_hash.get()) {
                             Ok(hash) => Ok(hash),
@@ -299,15 +303,14 @@ impl RpcHandler for LogsFilter {
                 // absent `topics` means "match any topic" rather than an error.
                 let topics_filters = param
                     .get("topics")
+                    .filter(|v| v.get().trim() != "null")
                     .map(|topics| parse_topics_filter(topics.get()))
                     .transpose()?
                     .flatten();
                 // The spec models the filter as one of two shapes: a block range,
                 // or a single block by hash. Combining them is a malformed request
                 // rather than a silent precedence rule.
-                if block_hash.is_some()
-                    && (param.contains_key("fromBlock") || param.contains_key("toBlock"))
-                {
+                if block_hash.is_some() && (from_block_raw.is_some() || to_block_raw.is_some()) {
                     return Err(RpcErr::BadParams(
                         "`blockHash` cannot be combined with `fromBlock` or `toBlock`".to_string(),
                     ));
@@ -752,6 +755,13 @@ async fn fetch_logs(
             }
         }
         None => {
+            if matches!(filter.from_block, BlockIdentifier::Tag(BlockTag::Pending))
+                || matches!(filter.to_block, BlockIdentifier::Tag(BlockTag::Pending))
+            {
+                return Err(RpcErr::InvalidParams(
+                    "pending logs are not supported".to_string(),
+                ));
+            }
             let from = filter
                 .from_block
                 .resolve_block_number(&storage)

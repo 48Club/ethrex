@@ -169,6 +169,8 @@ pub enum SimulationError {
     BlockNumberNotAscending { given: u64, prev: u64 },
     #[error("block timestamps must be in order: {given} <= {prev}")]
     TimestampNotAscending { given: u64, prev: u64 },
+    #[error("{0}")]
+    InvalidBlockTimestamp(String),
     #[error("block gas limit reached: {requested} > {remaining}")]
     BlockGasLimitReached { requested: u64, remaining: u64 },
     #[error("invalid transaction: {0}")]
@@ -1160,7 +1162,14 @@ impl Simulation<'_> {
                 header.excess_blob_gas = Some(next_ebg);
             }
             ext.apply_block_overrides(&mut header, true, block.spec.overrides.prev_randao)
-                .map_err(SimulationError::InvalidParams)?;
+                .map_err(|e| match e {
+                    crate::error::BlockOverrideError::ServerError(m) => {
+                        SimulationError::ServerError(m)
+                    }
+                    crate::error::BlockOverrideError::InvalidBlockTimestamp(m) => {
+                        SimulationError::InvalidBlockTimestamp(m)
+                    }
+                })?;
             let sim_fork = self.chain_config.fork_at(header.number, header.timestamp);
             let sim_vm_type = self.blockchain.vm_type().map_err(internal)?;
             for (address, ov) in &block.spec.state_overrides {

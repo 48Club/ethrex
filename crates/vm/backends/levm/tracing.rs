@@ -68,6 +68,9 @@ impl LEVM {
             .into_iter()
             .enumerate()
         {
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
+            }
             if stop_index.is_some_and(|stop| stop == index) {
                 break;
             }
@@ -567,6 +570,9 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
+            }
             let mut env = Self::setup_env_with_config(
                 tx,
                 sender,
@@ -619,6 +625,9 @@ impl LEVM {
             .get_transactions_with_sender(crypto)
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
+            }
             let mut env = Self::setup_env_with_config(
                 tx,
                 sender,
@@ -681,6 +690,9 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
+            }
             let mut env = Self::setup_env_with_config(
                 tx,
                 sender,

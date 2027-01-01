@@ -675,6 +675,7 @@ fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
         SimulationError::TooManyBlocks => -38026,
         SimulationError::BlockNumberNotAscending { .. } => -38020,
         SimulationError::TimestampNotAscending { .. } => -38021,
+        SimulationError::InvalidBlockTimestamp(_) => -38021,
         SimulationError::BlockGasLimitReached { .. } => -38015,
         SimulationError::InvalidTx(validation_error) => validation_error_code(validation_error),
         SimulationError::InvalidParams(_) => -32602,

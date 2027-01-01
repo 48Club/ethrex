@@ -420,6 +420,16 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
         debug!("Requested receipts for block: {}", self.block);
         let kept_hash = match &self.block {
             BlockIdentifierOrHash::Hash(hash) => Some(*hash),
+            BlockIdentifierOrHash::CanonicalHash(hash) => {
+                if let Some(number) = context.storage.get_block_number_sync(*hash)?
+                    && context.storage.get_canonical_block_hash_sync(number)? != Some(*hash)
+                {
+                    return Err(RpcErr::ServerError(
+                        "hash is not currently canonical".to_string(),
+                    ));
+                }
+                Some(*hash)
+            }
             BlockIdentifierOrHash::Identifier(id) => match id.number_in_memory(&context.storage) {
                 Some(number) => context.storage.get_canonical_block_hash(number).await?,
                 None => None,
@@ -685,6 +695,16 @@ async fn block_hash_of(
 ) -> Result<Option<BlockHash>, RpcErr> {
     match block {
         BlockIdentifierOrHash::Hash(hash) => Ok(Some(*hash)),
+        BlockIdentifierOrHash::CanonicalHash(hash) => {
+            if let Some(number) = storage.get_block_number(*hash).await?
+                && storage.get_canonical_block_hash_sync(number)? != Some(*hash)
+            {
+                return Err(RpcErr::ServerError(
+                    "hash is not currently canonical".to_string(),
+                ));
+            }
+            Ok(Some(*hash))
+        }
         BlockIdentifierOrHash::Identifier(id) => {
             canonical_hash_at(storage, id.resolve_block_number(storage).await?).await
         }

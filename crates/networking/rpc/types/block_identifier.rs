@@ -44,6 +44,8 @@ pub enum BlockIdentifier {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifierOrHash {
     Hash(BlockHash),
+    /// EIP-1898 `{"blockHash": "0x...", "requireCanonical": true}`.
+    CanonicalHash(BlockHash),
     Identifier(BlockIdentifier),
 }
 
@@ -193,17 +195,41 @@ impl BlockIdentifier {
 }
 
 impl BlockIdentifierOrHash {
+    /// Rejects a [`Self::CanonicalHash`] selector whose stored header is not on the canonical chain.
+    pub fn ensure_canonical_header(
+        &self,
+        storage: &Store,
+        header: &BlockHeader,
+    ) -> Result<(), RpcErr> {
+        if let BlockIdentifierOrHash::CanonicalHash(hash) = self
+            && storage.get_canonical_block_hash_sync(header.number)? != Some(*hash)
+        {
+            return Err(RpcErr::ServerError(
+                "hash is not currently canonical".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The header of the block this names. A hash names its own block, canonical or not,
-    /// and is read directly rather than through the number it is stored under.
+    /// and is read directly rather than through the number it is stored under. When
+    /// `requireCanonical: true` was supplied via EIP-1898, non-canonical hashes return an error.
     pub async fn resolve_block_header(
         &self,
         storage: &Store,
-    ) -> Result<Option<BlockHeader>, StoreError> {
+    ) -> Result<Option<BlockHeader>, RpcErr> {
         match self {
             BlockIdentifierOrHash::Hash(block_hash) => {
-                storage.get_block_header_by_hash(*block_hash)
+                Ok(storage.get_block_header_by_hash(*block_hash)?)
             }
-            BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await,
+            BlockIdentifierOrHash::CanonicalHash(block_hash) => {
+                let Some(header) = storage.get_block_header_by_hash(*block_hash)? else {
+                    return Ok(None);
+                };
+                self.ensure_canonical_header(storage, &header)?;
+                Ok(Some(header))
+            }
+            BlockIdentifierOrHash::Identifier(id) => Ok(id.resolve_block_header(storage).await?),
         }
     }
 
@@ -212,7 +238,7 @@ impl BlockIdentifierOrHash {
     pub async fn resolve_block_header_arc(
         &self,
         storage: &Store,
-    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+    ) -> Result<Option<Arc<BlockHeader>>, RpcErr> {
         if matches!(
             self,
             BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest))
@@ -229,9 +255,16 @@ impl BlockIdentifierOrHash {
     pub fn resolve_block_header_sync(
         &self,
         storage: &Store,
-    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+    ) -> Result<Option<Arc<BlockHeader>>, RpcErr> {
         let header = match self {
             BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+            BlockIdentifierOrHash::CanonicalHash(hash) => {
+                let Some(header) = storage.get_block_header_by_hash(*hash)? else {
+                    return Ok(None);
+                };
+                self.ensure_canonical_header(storage, &header)?;
+                Some(header)
+            }
             BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest)) => {
                 return Ok(Some(storage.try_get_latest_block_header()?));
             }
@@ -251,10 +284,23 @@ impl BlockIdentifierOrHash {
     pub async fn resolve_block_number(
         &self,
         storage: &Store,
-    ) -> Result<Option<BlockNumber>, StoreError> {
+    ) -> Result<Option<BlockNumber>, RpcErr> {
         match self {
-            BlockIdentifierOrHash::Identifier(id) => id.resolve_block_number(storage).await,
-            BlockIdentifierOrHash::Hash(block_hash) => storage.get_block_number(*block_hash).await,
+            BlockIdentifierOrHash::Identifier(id) => Ok(id.resolve_block_number(storage).await?),
+            BlockIdentifierOrHash::Hash(block_hash) => {
+                Ok(storage.get_block_number(*block_hash).await?)
+            }
+            BlockIdentifierOrHash::CanonicalHash(block_hash) => {
+                let Some(number) = storage.get_block_number(*block_hash).await? else {
+                    return Ok(None);
+                };
+                if storage.get_canonical_block_hash_sync(number)? != Some(*block_hash) {
+                    return Err(RpcErr::ServerError(
+                        "hash is not currently canonical".to_string(),
+                    ));
+                }
+                Ok(Some(number))
+            }
         }
     }
 
@@ -262,7 +308,9 @@ impl BlockIdentifierOrHash {
     /// head, or a hash it has not seen.
     pub fn not_found(&self) -> RpcErr {
         let block = match self {
-            BlockIdentifierOrHash::Hash(hash) => format!("{hash:#x}"),
+            BlockIdentifierOrHash::Hash(hash) | BlockIdentifierOrHash::CanonicalHash(hash) => {
+                format!("{hash:#x}")
+            }
             BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(number)) => {
                 format!("{number:#x}")
             }
@@ -286,8 +334,8 @@ impl BlockIdentifierOrHash {
     }
 
     pub fn parse(serde_value: Value, arg_index: u64) -> Result<BlockIdentifierOrHash, RpcErr> {
-        // EIP-1898 object form: {"blockHash": "0x.."} or {"blockNumber": "0x.." | tag}.
-        // `requireCanonical` is accepted but not enforced (matches geth's permissive behavior).
+        // EIP-1898 object form: {"blockHash": "0x..", "requireCanonical": bool} or
+        // {"blockNumber": "0x.." | tag}.
         if let Value::Object(map) = &serde_value {
             if map.contains_key("blockHash") && map.contains_key("blockNumber") {
                 return Err(RpcErr::BadParams(
@@ -295,12 +343,25 @@ impl BlockIdentifierOrHash {
                         .to_string(),
                 ));
             }
+            let require_canonical = match map.get("requireCanonical") {
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(RpcErr::BadParams(
+                        "EIP-1898 `requireCanonical` must be a boolean".to_string(),
+                    ));
+                }
+                None => false,
+            };
             if let Some(hash_value) = map.get("blockHash") {
                 let hex_str = serde_json::from_value::<String>(hash_value.clone())
                     .map_err(|e| RpcErr::BadParams(e.to_string()))?;
                 let block_hash =
                     BlockHash::from_str(&hex_str).map_err(|_| RpcErr::BadHexFormat(arg_index))?;
-                return Ok(BlockIdentifierOrHash::Hash(block_hash));
+                return Ok(if require_canonical {
+                    BlockIdentifierOrHash::CanonicalHash(block_hash)
+                } else {
+                    BlockIdentifierOrHash::Hash(block_hash)
+                });
             }
             if let Some(number_value) = map.get("blockNumber") {
                 return BlockIdentifier::parse(number_value.clone(), arg_index)
@@ -324,7 +385,7 @@ impl BlockIdentifierOrHash {
     }
 
     #[allow(unused)]
-    pub async fn is_latest(&self, storage: &Store) -> Result<bool, StoreError> {
+    pub async fn is_latest(&self, storage: &Store) -> Result<bool, RpcErr> {
         if self == &BlockTag::Latest {
             return Ok(true);
         }
@@ -357,6 +418,9 @@ impl From<BlockIdentifierOrHash> for Value {
             // The object form of EIP-1898: methods that only take a number or a tag as a string
             // would take a hash for a number.
             BlockIdentifierOrHash::Hash(hash) => json!({"blockHash": format!("{hash:#x}")}),
+            BlockIdentifierOrHash::CanonicalHash(hash) => {
+                json!({"blockHash": format!("{hash:#x}"), "requireCanonical": true})
+            }
             BlockIdentifierOrHash::Identifier(id) => id.into(),
         }
     }
@@ -395,7 +459,9 @@ impl Display for BlockIdentifierOrHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BlockIdentifierOrHash::Identifier(id) => id.fmt(f),
-            BlockIdentifierOrHash::Hash(hash) => hash.fmt(f),
+            BlockIdentifierOrHash::Hash(hash) | BlockIdentifierOrHash::CanonicalHash(hash) => {
+                hash.fmt(f)
+            }
         }
     }
 }
@@ -489,7 +555,18 @@ mod tests {
         let parsed =
             BlockIdentifierOrHash::parse(json!({"blockHash": hash, "requireCanonical": true}), 0)
                 .unwrap();
-        assert!(matches!(parsed, BlockIdentifierOrHash::Hash(_)));
+        assert!(matches!(parsed, BlockIdentifierOrHash::CanonicalHash(_)));
+        let parsed_false =
+            BlockIdentifierOrHash::parse(json!({"blockHash": hash, "requireCanonical": false}), 0)
+                .unwrap();
+        assert!(matches!(parsed_false, BlockIdentifierOrHash::Hash(_)));
+        assert!(
+            BlockIdentifierOrHash::parse(
+                json!({"blockHash": hash, "requireCanonical": "yes"}),
+                0
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -775,9 +775,11 @@ impl Syncer {
         #[cfg(not(feature = "rocksdb"))]
         let had_temp_accounts = false;
         let building_marker = crate::utils::get_rocksdb_account_trie_building_marker(&self.datadir);
+        #[cfg(feature = "rocksdb")]
         if !store.is_inline_merkle_v2() && (had_account_snapshots || had_temp_accounts) {
             let _ = std::fs::create_dir_all(&self.datadir);
             let _ = std::fs::write(&building_marker, b"1");
+            let _ = store.set_rocksdb_account_trie_ready(false);
         }
         let skip_start_env = std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty());
         let genesis_state_root = store
@@ -791,6 +793,7 @@ impl Syncer {
             && !had_account_snapshots
             && !had_temp_accounts
             && !building_marker.exists()
+            && store.is_rocksdb_account_trie_ready().unwrap_or(false)
             && store
                 .get_header_download_checkpoint()
                 .await

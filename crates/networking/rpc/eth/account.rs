@@ -44,7 +44,9 @@ pub(crate) fn resolve_witness_head_db(
         BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(num)) => {
             *num == snap.block_number()
         }
-        BlockIdentifierOrHash::Hash(hash) => *hash == snap.block_hash(),
+        BlockIdentifierOrHash::Hash(hash) | BlockIdentifierOrHash::CanonicalHash(hash) => {
+            *hash == snap.block_hash()
+        }
         _ => false,
     };
     matches.then(|| snap.vm_db())
@@ -263,6 +265,13 @@ async fn resolve_state_root(
     }
     let header = match block {
         BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+        BlockIdentifierOrHash::CanonicalHash(hash) => {
+            let Some(header) = storage.get_block_header_by_hash(*hash)? else {
+                return Err(block.not_found());
+            };
+            block.ensure_canonical_header(storage, &header)?;
+            Some(header)
+        }
         BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await?,
     };
     let Some(header) = header else {

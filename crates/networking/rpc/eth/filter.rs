@@ -135,6 +135,21 @@ impl NewFilterRequest {
         filters: ActiveFilters,
         limits: &LogQueryLimits,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
+        if matches!(
+            self.request_data.from_block,
+            crate::types::block_identifier::BlockIdentifier::Tag(
+                crate::types::block_identifier::BlockTag::Pending
+            )
+        ) || matches!(
+            self.request_data.to_block,
+            crate::types::block_identifier::BlockIdentifier::Tag(
+                crate::types::block_identifier::BlockTag::Pending
+            )
+        ) {
+            return Err(RpcErr::InvalidParams(
+                "pending logs are not supported".to_string(),
+            ));
+        }
         let from = self
             .request_data
             .from_block

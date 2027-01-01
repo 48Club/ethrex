@@ -8963,6 +8963,30 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Sets or clears the durable positive marker indicating that RocksDB Phase 1
+    /// `insert_accounts` completed cleanly for the active snap sync cycle.
+    pub fn set_rocksdb_account_trie_ready(&self, ready: bool) -> Result<(), StoreError> {
+        let key = snap_state_key(SnapStateIndex::RocksDbAccountTrieReady);
+        let mut tx = self.backend.begin_write()?;
+        if ready {
+            tx.put(SNAP_STATE, &key, b"1")?;
+        } else {
+            tx.delete(SNAP_STATE, &key)?;
+        }
+        tx.commit()
+    }
+
+    /// Returns `true` iff RocksDB Phase 1 `insert_accounts` completed cleanly for the active
+    /// snap sync cycle (automatically cleared on `clear_snap_state`).
+    pub fn is_rocksdb_account_trie_ready(&self) -> Result<bool, StoreError> {
+        let key = snap_state_key(SnapStateIndex::RocksDbAccountTrieReady);
+        Ok(self
+            .backend
+            .begin_read()?
+            .get(SNAP_STATE, &key)?
+            .is_some_and(|b| b.as_slice() == b"1"))
+    }
+
     /// The `forkchoice_update` and `new_payload` methods require the `latest_valid_hash`
     /// when processing an invalid payload. To provide this, we must track invalid chains.
     ///

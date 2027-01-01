@@ -4420,7 +4420,7 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
         _header: &mut BlockHeader,
         _has_time_override: bool,
         _explicit_prev_randao: Option<H256>,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::error::BlockOverrideError> {
         Ok(())
     }
 

@@ -441,6 +441,24 @@ impl Evm {
         levm::native_system_contracts::parent_hash_write(block_header, &mut self.db, self.vm_type)
     }
 
+    /// Runs [`CustomPrecompiles::on_before_replay_tx`] on this EVM before tracing `tx`,
+    /// returning `true` if any account state was modified (e.g. BSC sweeping `SYSTEM_ADDRESS`
+    /// fees into `header.coinbase` before the first Parlia system transaction).
+    pub fn prepare_replay_tx(
+        &mut self,
+        header: &BlockHeader,
+        tx: &Transaction,
+    ) -> Result<bool, EvmError> {
+        let Some(custom) = self.db.custom_precompiles.clone() else {
+            return Ok(false);
+        };
+        let sender = tx
+            .sender(self.crypto.as_ref())
+            .map_err(|e| EvmError::Transaction(e.to_string()))?;
+        custom.on_before_replay_tx(&mut self.db, header, tx, sender)?;
+        Ok(!self.db.current_accounts_state.is_empty())
+    }
+
     /// Wraps [LEVM::beacon_root_contract_call], [LEVM::process_block_hash_history].
     /// This function is used to run/apply all the system contracts to the state.
     pub fn apply_system_calls(&mut self, block_header: &BlockHeader) -> Result<(), EvmError> {

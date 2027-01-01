@@ -73,9 +73,9 @@ impl RpcHandler for FeeHistoryRequest {
         let params = params
             .as_ref()
             .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
-        if params.len() != 3 {
+        if params.len() < 2 || params.len() > 3 {
             return Err(RpcErr::BadParams(format!(
-                "Expected 3 params, got {}",
+                "Expected 2 or 3 params, got {}",
                 params.len()
             )));
         };
@@ -86,7 +86,11 @@ impl RpcHandler for FeeHistoryRequest {
                 "Too large block_count parameter".to_owned(),
             ));
         }
-        let rp: Vec<f64> = serde_json::from_str(params[2].get())?;
+        let rp: Vec<f64> = match params.get(2) {
+            None => Vec::new(),
+            Some(raw) if raw.get().trim() == "null" => Vec::new(),
+            Some(raw) => serde_json::from_str(raw.get())?,
+        };
         // NOTE: This check is offspec
         if rp.len() > MAX_PERCENTILE_ARRAY_LEN {
             return Err(RpcErr::BadParams(format!(
@@ -171,7 +175,10 @@ impl FeeHistoryRequest {
         );
 
         if self.block_count == 0 {
-            return finish(FeeHistoryResponse::default());
+            return finish(FeeHistoryResponse {
+                oldest_block: "0x0".to_string(),
+                ..Default::default()
+            });
         }
 
         let (start_block, end_block) = get_range(
@@ -451,11 +458,16 @@ fn fee_history_entry(
     } else {
         None
     };
+    let base_fee_per_blob_gas = if header.excess_blob_gas.is_some() {
+        blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?
+    } else {
+        U256::zero()
+    };
     Ok(Ok((
         hash,
         FeeHistoryBlockEntry {
             base_fee_per_gas,
-            base_fee_per_blob_gas: blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?,
+            base_fee_per_blob_gas,
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
             sorted_priority_fees,

@@ -1047,6 +1047,24 @@ pub trait CustomRpcHandler: Send + Sync {
         None
     }
 
+    /// Optional WebSocket `Origin` allowlist (`--ws.origins`).
+    /// - `None`: no `Origin` check (upstream permissive default).
+    /// - `Some(&[])`: allow omitted `Origin` or `localhost`/loopback/local hostname (matching `go-bsc`).
+    /// - `Some(origins)`: allow omitted `Origin`, `"*"`, or origins matching the listed rules.
+    fn ws_origins(&self) -> Option<&[String]> {
+        None
+    }
+
+    /// Optional public HTTP max request body size override (in bytes).
+    fn http_max_body_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Optional public WebSocket max incoming message/frame size override (in bytes).
+    fn ws_max_message_size(&self) -> Option<usize> {
+        None
+    }
+
     /// Optional EVM execution timeout (`--rpc.evmtimeout`) for `eth_call`, `eth_estimateGas`,
     /// `eth_createAccessList`, and `eth_simulateV1`. `Some(Duration::ZERO)` disables timeouts.
     fn rpc_evm_timeout(&self) -> Option<std::time::Duration> {
@@ -2003,13 +2021,26 @@ async fn bind_api_inner(
         post(handle_http_request)
     };
     let shared_context = Arc::new(service_context.clone());
-    let http_router = Router::new()
-        .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
-        .route(
-            "/debug/pprof/allocs/flamegraph",
-            axum::routing::get(handle_get_heap_flamegraph),
-        )
-        .route("/", root)
+    let mut http_router = Router::new().route("/", root);
+    if service_context
+        .allowed_namespaces
+        .contains(&RpcNamespace::Debug)
+    {
+        http_router = http_router
+            .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
+            .route(
+                "/debug/pprof/allocs/flamegraph",
+                axum::routing::get(handle_get_heap_flamegraph),
+            );
+    }
+    if let Some(limit) = service_context
+        .custom_rpc_handler
+        .as_ref()
+        .and_then(|h| h.http_max_body_size())
+    {
+        http_router = http_router.layer(DefaultBodyLimit::max(limit));
+    }
+    let http_router = http_router
         .layer(cors.clone())
         .with_state(Arc::clone(&shared_context));
 
@@ -3250,17 +3281,118 @@ pub const WS_MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
 /// `ws` with the size limits every RPC WebSocket upgrade applies to what clients send (see
 /// [`WS_MAX_MESSAGE_SIZE`]).
 pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
-    ws.max_message_size(WS_MAX_MESSAGE_SIZE)
-        .max_frame_size(WS_MAX_MESSAGE_SIZE)
+    limit_websocket_messages_with(ws, WS_MAX_MESSAGE_SIZE)
+}
+
+pub fn limit_websocket_messages_with(ws: WebSocketUpgrade, max_size: usize) -> WebSocketUpgrade {
+    ws.max_message_size(max_size).max_frame_size(max_size)
+}
+
+/// Parses an origin or origin rule into `(scheme, host, port)` (lowercased), matching
+/// `go-bsc` `rpc/websocket.go`'s `parseOriginURL`.
+fn parse_ws_origin(raw: &str) -> Option<(Option<String>, String, Option<String>)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        if s.is_empty() || r.is_empty() {
+            return None;
+        }
+        (Some(s.to_string()), r)
+    } else {
+        (None, trimmed.as_str())
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            (!p.is_empty()).then(|| p.to_string())
+        } else if tail.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        (ipv6.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() {
+            return None;
+        }
+        (h.to_string(), (!p.is_empty()).then(|| p.to_string()))
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+/// Validates a browser WebSocket `Origin` header against `--ws.origins`, matching
+/// `go-bsc v1.8.3` (`rpc/websocket.go:76-185`).
+fn is_ws_origin_allowed(allowed_origins: &[String], origin_header: &str) -> bool {
+    if allowed_origins.iter().any(|o| o.trim() == "*") {
+        return true;
+    }
+    let Some((Some(b_scheme), b_host, b_port)) = parse_ws_origin(origin_header) else {
+        return false;
+    };
+    let explicit_rules: Vec<&str> = allowed_origins
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if explicit_rules.is_empty() {
+        return matches!(b_host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    }
+    explicit_rules.into_iter().any(|rule| {
+        let Some((r_scheme, r_host, r_port)) = parse_ws_origin(rule) else {
+            return false;
+        };
+        if let Some(ref s) = r_scheme
+            && s != &b_scheme
+        {
+            return false;
+        }
+        if r_host != b_host {
+            return false;
+        }
+        if let Some(ref p) = r_port
+            && r_port.as_deref() != b_port.as_deref()
+        {
+            let _ = p;
+            return false;
+        }
+        true
+    })
 }
 
 /// WebSocket upgrade handler. Shared by the merged HTTP listener (as the `GET` route) and
 /// the standalone WebSocket listener. A `GET` without a valid upgrade is rejected by
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
 async fn ws_upgrade_handler(
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
     State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
+    if let Some(allowed) = ctx.custom_rpc_handler.as_ref().and_then(|h| h.ws_origins())
+        && let Some(raw_origin) = headers.get(axum::http::header::ORIGIN)
+        && raw_origin
+            .to_str()
+            .ok()
+            .is_none_or(|orig| !is_ws_origin_allowed(allowed, orig))
+    {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    let max_msg_size = ctx
+        .custom_rpc_handler
+        .as_ref()
+        .and_then(|h| h.ws_max_message_size())
+        .unwrap_or(WS_MAX_MESSAGE_SIZE);
     let ws_ctx = match ctx
         .custom_rpc_handler
         .as_ref()
@@ -3273,7 +3405,8 @@ async fn ws_upgrade_handler(
         }
         None => ctx,
     };
-    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ws_ctx))
+    limit_websocket_messages_with(ws, max_msg_size)
+        .on_upgrade(|socket| serve_public_websocket(socket, ws_ctx))
 }
 
 /// Serves a public WebSocket connection as [`serve_websocket`] does, with each request
@@ -3617,7 +3750,10 @@ fn check_read_only_by_hash_canonical_guard(
         "eth_getRawTransactionByBlockHashAndIndex"
         | "eth_getRawTransactionByBlockNumberAndIndex" => {
             match GetRawTransactionByBlockAndIndex::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }
@@ -3625,7 +3761,10 @@ fn check_read_only_by_hash_canonical_guard(
         }
         "eth_getBlockTransactionCountByHash" | "eth_getBlockTransactionCountByNumber" => {
             match GetBlockTransactionCountRequest::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }
@@ -3633,7 +3772,10 @@ fn check_read_only_by_hash_canonical_guard(
         }
         "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
             match GetUncleCountRequest::parse(&request.params)?.block {
-                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash)
+                | crate::types::block_identifier::BlockIdentifierOrHash::CanonicalHash(hash) => {
+                    hash
+                }
                 crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
                     return Ok(false);
                 }

@@ -1014,7 +1014,7 @@ fn trace_call_overrides(
             let mut hdr = set.apply_to(header.clone(), chain_config)?;
             if let Some(ext) = &blockchain.options.chain_extension {
                 ext.apply_block_overrides(&mut hdr, set.time.is_some(), set.random)
-                    .map_err(RpcErr::BadParams)?;
+                    .map_err(|e| RpcErr::ServerError(e.to_string()))?;
             }
             Some(hdr)
         }

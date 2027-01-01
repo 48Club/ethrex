@@ -10,6 +10,17 @@ use ethrex_vm::EvmError;
 // Re-export InvalidBlockError from ethrex-common for backwards compatibility
 pub use ethrex_common::InvalidBlockError;
 
+/// Chain-specific error returned by `ChainExtension::apply_block_overrides` so callers can map
+/// millisecond-timestamp overflows to EIP-7212/eth_simulateV1 `-38021` while keeping other
+/// override rejections on `-32000`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockOverrideError {
+    #[error("{0}")]
+    ServerError(String),
+    #[error("{0}")]
+    InvalidBlockTimestamp(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     #[error("Invalid Block: {0}")]

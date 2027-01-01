@@ -195,7 +195,7 @@ impl CallRequest {
                 let mut hdr = bo.apply_to((*header).clone(), &chain_config)?;
                 if let Some(ext) = &context.blockchain.options.chain_extension {
                     ext.apply_block_overrides(&mut hdr, bo.time.is_some(), bo.random)
-                        .map_err(RpcErr::BadParams)?;
+                        .map_err(|e| RpcErr::ServerError(e.to_string()))?;
                 }
                 Some(hdr)
             }
@@ -1024,11 +1024,22 @@ impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
         // An unknown block, or an index past the end of a known one, both yield
         // `null` rather than an error — same as the decoded by-index getters.
         let tx = match &self.block {
-            BlockIdentifierOrHash::Hash(block_hash) => {
+            BlockIdentifierOrHash::Hash(block_hash)
+            | BlockIdentifierOrHash::CanonicalHash(block_hash) => {
                 let Some(block_number) = context.storage.get_block_number(*block_hash).await?
                 else {
                     return Ok(None);
                 };
+                if matches!(self.block, BlockIdentifierOrHash::CanonicalHash(_))
+                    && context
+                        .storage
+                        .get_canonical_block_hash_sync(block_number)?
+                        != Some(*block_hash)
+                {
+                    return Err(RpcErr::ServerError(
+                        "hash is not currently canonical".to_string(),
+                    ));
+                }
                 let Some(tx) = transaction_of_block(
                     &context.storage,
                     block_number,
@@ -1182,7 +1193,7 @@ impl TypedRpcHandler for EstimateGasRequest {
                 let mut hdr = bo.apply_to(block_header.clone(), &chain_config)?;
                 if let Some(ext) = &context.blockchain.options.chain_extension {
                     ext.apply_block_overrides(&mut hdr, bo.time.is_some(), bo.random)
-                        .map_err(RpcErr::BadParams)?;
+                        .map_err(|e| RpcErr::ServerError(e.to_string()))?;
                 }
                 Some(hdr)
             }

@@ -31,4 +31,7 @@ pub enum SnapStateIndex {
     StateTrieRebuildCheckpoint = 3,
     // Storage tries awaiting rebuild (AccountHash, ExpectedRoot)
     StorageTrieRebuildPending = 4,
+    // Positive marker written only after RocksDB Phase 1 `insert_accounts` completes cleanly
+    // and removes `account_state_snapshots` / `temp_acc_dir`, cleared on snap completion or recovery.
+    RocksDbAccountTrieReady = 5,
 }
