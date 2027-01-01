@@ -136,7 +136,8 @@ impl HeaderPeerBackoff {
             1 => 5,
             2 => 15,
             3 => 45,
-            _ => 120,
+            // Less than a batch waits for progress, so that it can still use the peer.
+            _ => 60,
         };
         if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
             self.cooldown_until = until;
@@ -199,11 +200,11 @@ async fn ask_peer_head_number(
             id: _,
             block_headers,
         })) => {
-            if !block_headers.is_empty() {
-                let sync_head_number = block_headers
-                    .last()
-                    .ok_or(PeerHandlerError::BlockHeaders)?
-                    .number;
+            if let Some(header) = block_headers.last() {
+                if header.hash() != sync_head {
+                    return Err(PeerHandlerError::InvalidHeaders);
+                }
+                let sync_head_number = header.number;
                 trace!(
                     "Sync Log 12: Received sync head block headers from peer {peer_id}, sync head number {sync_head_number}"
                 );

@@ -5653,6 +5653,7 @@ mod tests {
     };
     use ethrex_crypto::keccak::keccak_hash;
     use ethrex_storage::{EngineType, Store};
+    use serde_json::json;
     use std::io::BufReader;
     use std::str::FromStr;
     use std::{fs::File, path::Path};

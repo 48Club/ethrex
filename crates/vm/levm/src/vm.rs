@@ -4323,28 +4323,29 @@ impl<'a> VM<'a> {
             let value = self.current_call_frame.msg_value;
             let is_direct_call = target_address == code_address;
 
-            let stateful_res = if self
-                .db
-                .custom_precompiles
-                .as_ref()
-                .is_some_and(|c| c.is_stateful(&self.effective_precompile_address(code_address)))
-            {
-                let input_owned = self.current_call_frame.calldata.with_slice(|s| s.to_vec())?;
-                self.try_execute_stateful_custom_precompile(
-                    code_address,
-                    target_address,
-                    caller,
-                    is_static,
-                    is_direct_call,
-                    value,
-                    &input_owned,
-                    gas_remaining,
-                    precompile_gas_limit,
-                    &mut gas_remaining,
-                )?
-            } else {
-                None
-            };
+            let stateful_res =
+                if self.db.custom_precompiles.as_ref().is_some_and(|c| {
+                    c.is_stateful(&self.effective_precompile_address(code_address))
+                }) {
+                    let input_owned = self
+                        .current_call_frame
+                        .calldata
+                        .with_slice(|s| s.to_vec())?;
+                    self.try_execute_stateful_custom_precompile(
+                        code_address,
+                        target_address,
+                        caller,
+                        is_static,
+                        is_direct_call,
+                        value,
+                        &input_owned,
+                        gas_remaining,
+                        precompile_gas_limit,
+                        &mut gas_remaining,
+                    )?
+                } else {
+                    None
+                };
 
             let result = match stateful_res {
                 Some(ctx) => Ok(ctx),
@@ -5831,7 +5832,10 @@ impl<'a> VM<'a> {
     /// Executes a stateful custom precompile (such as BSC BEP-702 CAS20) inside a nested
     /// `state_journal` + `substate` + `tracer` checkpoint so `Return` commits writes/logs/refunds
     /// and `Revert`/`OutOfGas`/`Fatal` roll back all state, warmth, and log mutations atomically.
-    #[expect(clippy::too_many_arguments, reason = "full frame context for stateful precompile")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "full frame context for stateful precompile"
+    )]
     pub(crate) fn try_execute_stateful_custom_precompile(
         &mut self,
         code_address: Address,
@@ -6057,7 +6061,7 @@ impl<'a> VM<'a> {
                 *gas_remaining_out = 0;
                 Ok(Some(ContextResult {
                     result: TxResult::Revert(
-                        ExceptionalHalt::Precompile( crate::errors::PrecompileError::NotEnoughGas )
+                        ExceptionalHalt::Precompile(crate::errors::PrecompileError::NotEnoughGas)
                             .into(),
                     ),
                     gas_used: tx_gas_limit_for_ctx,
@@ -8399,6 +8403,176 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                     .contains(&SubstateJournalEntry::AccessedAddress(addr(DELEGATE))),
                 "{kind:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// Force a real store miss for the delegate and compare against a preseeded
+    /// code map. Both calls must observe the same result across frame returns.
+    /// Only a ready delegate loaded by the CALL gets its own handle, and a failed
+    /// load is reported without caching anything.
+    #[test]
+    fn delegated_code_miss_matches_seeded_return_revert_and_single_hop() -> Result<(), VMError> {
+        struct DelegateStore {
+            code: Code,
+            fail: bool,
+        }
+        impl crate::db::Database for DelegateStore {
+            fn get_account_state(
+                &self,
+                _: Address,
+            ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, hash: H256) -> Result<Code, DatabaseError> {
+                assert_eq!(hash, self.code.hash);
+                if self.fail {
+                    return Err(DatabaseError::Custom("delegate load".to_owned()));
+                }
+                Ok(self.code.clone())
+            }
+            fn get_code_metadata(&self, hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                assert_eq!(hash, self.code.hash);
+                Ok(CodeMetadata {
+                    length: self.code.code().len() as u64,
+                })
+            }
+        }
+        let code = |bytes: Vec<u8>| {
+            Code::from_bytecode(Bytes::from(bytes), ethrex_crypto::native_crypto())
+        };
+        let indicator = |target| {
+            code(
+                SET_CODE_DELEGATION_BYTES
+                    .into_iter()
+                    .chain(addr(target).0)
+                    .collect(),
+            )
+        };
+        let answer = |op| code(vec![0x60, 42, 0x5f, 0x52, 0x60, 32, 0x5f, op]);
+        // Jump over an INVALID, so the answer needs the delegate's bitmap.
+        let jumping = || {
+            code(vec![
+                0x60, 4, 0x56, 0xfe, 0x5b, 0x60, 42, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3,
+            ])
+        };
+        for op in [0xf1, 0xf2, 0xf4, 0xfa] {
+            let mut parent = Vec::new();
+            for offset in [0u8, 64] {
+                // Two output words per invocation, success bit and returned data.
+                parent.extend([0x60, 32, 0x60, offset + 32, 0x5f, 0x5f]);
+                if matches!(op, 0xf1 | 0xf2) {
+                    parent.push(0x5f);
+                }
+                parent.push(0x73);
+                parent.extend(addr(DELEGATED).0);
+                parent.extend([0x61, 0x7f, 0xff, op, 0x60, offset, 0x52]);
+            }
+            parent.extend([0x60, 128, 0x5f, 0xf3]);
+            let mut ready_gas = None;
+            for (target, ready, success, output) in [
+                (answer(0xf3), true, 1, 42),
+                (answer(0xfd), true, 0, 42),
+                (indicator(OTHER), true, 0, 0),
+                (jumping(), true, 1, 42),
+                (jumping(), false, 1, 42),
+            ] {
+                // The ready-bitmap path includes the empty bitmap.
+                if ready {
+                    let _ = target.jumpdests();
+                }
+                let mut expected = [0u8; 128];
+                for base in [0usize, 64] {
+                    expected[base + 31] = success;
+                    expected[base + 63] = output;
+                }
+                let mut gas = None;
+                // Running the pending delegate scans it, so only its first pass differs.
+                let passes = [(false, false), (true, false), (false, true)];
+                for (seeded, fail) in passes.into_iter().take(if ready { 3 } else { 1 }) {
+                    let mut accounts = FxHashMap::default();
+                    for (who, bytecode) in [
+                        (ORIGIN, Code::default()),
+                        (RECIPIENT, code(parent.clone())),
+                        (DELEGATED, indicator(DELEGATE)),
+                        (DELEGATE, target.clone()),
+                        // Unlike any target, so it cannot replace the seeded handle.
+                        (
+                            OTHER,
+                            code(vec![0x60, 43, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]),
+                        ),
+                    ] {
+                        accounts.insert(
+                            addr(who),
+                            Account::new(U256::from(1_000_000), bytecode, 0, FxHashMap::default()),
+                        );
+                    }
+                    let mut db = GeneralizedDatabase::new_with_account_state(
+                        Arc::new(DelegateStore {
+                            code: target.clone(),
+                            fail,
+                        }),
+                        accounts,
+                    );
+                    if !seeded {
+                        assert!(db.codes.remove(&target.hash).is_some());
+                    }
+                    let tx = call_to_recipient();
+                    let mut env = environment(Fork::Osaka);
+                    env.block_gas_limit = 30_000_000;
+                    let mut vm = VM::new(
+                        env,
+                        &mut db,
+                        &tx,
+                        LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )?;
+                    let result = vm.execute();
+                    drop(vm);
+                    if fail {
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(VMError::Internal(err))
+                                    if matches!(**err, InternalError::Database(_))
+                            ),
+                            "{op:#x}: {result:?}"
+                        );
+                        assert!(!db.codes.contains_key(&target.hash));
+                        continue;
+                    }
+                    let report = result?;
+                    assert!(report.is_success(), "{op:#x}: {:?}", report.result);
+                    assert_eq!(
+                        report.output.as_ref(),
+                        expected.as_slice(),
+                        "{op:#x}, seeded={seeded}"
+                    );
+                    assert_eq!(*gas.get_or_insert(report.gas_used), report.gas_used);
+                    assert_eq!(
+                        db.codes[&target.hash].shares_handle(&target),
+                        seeded || !ready,
+                        "{op:#x}, seeded={seeded}, ready={ready}"
+                    );
+                }
+                // The pending target follows the same code with a ready bitmap.
+                if ready {
+                    ready_gas = gas;
+                } else {
+                    assert_eq!(gas, ready_gas, "{op:#x}");
+                }
+            }
         }
         Ok(())
     }

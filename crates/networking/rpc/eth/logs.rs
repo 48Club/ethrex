@@ -768,12 +768,12 @@ async fn fetch_logs(
                     "invalid block range params".to_string(),
                 ));
             }
+            limits.check_block_range(from, to)?;
             if to > latest {
                 return Err(RpcErr::InvalidParams(
                     "block range extends beyond current head block".to_string(),
                 ));
             }
-            limits.check_block_range(from, to)?;
             let work = LogQueryWork::new(to - from + 1, &address_filter, &filter.topics);
             limits.check_work(&work)?;
             let hold = LogQueryHold::new(limits.reserve(&work)?);
