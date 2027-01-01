@@ -9368,13 +9368,14 @@ impl Store {
             partial_contracts: Vec<H256>,
             missing_codes: Vec<H256>,
         }
+        type RawKvPair = (Box<[u8]>, Box<[u8]>);
 
         let shard_results: Result<Vec<ShardScanResult>, StoreError> = subtrees
             .into_par_iter()
             .map(|(root_path, root_ref)| -> Result<ShardScanResult, StoreError> {
                 let shard_prefix: Vec<u8> = root_path.as_ref().to_vec();
                 let mut seq_iter = view.prefix_iterator(ACCOUNT_TRIE_NODES, &shard_prefix)?;
-                let mut peeked: Option<(Box<[u8]>, Box<[u8]>)> = None;
+                let mut peeked: Option<RawKvPair> = None;
 
                 let mut res = ShardScanResult {
                     accounts: 0,
@@ -9541,6 +9542,26 @@ impl Store {
                                                 view.prefix_iterator(ACCOUNT_TRIE_NODES, target)?;
                                         }
                                     }
+                                }
+                            }
+                            if found_bytes.is_none() {
+                                if peeked.is_none() {
+                                    peeked = match seq_iter.next() {
+                                        Some(Ok(kv)) => Some(kv),
+                                        Some(Err(e)) => return Err(e),
+                                        None => None,
+                                    };
+                                }
+                                if let Some((k, _)) = &peeked
+                                    && k.as_ref() == target
+                                {
+                                    if let Some((_, v)) = peeked.take() {
+                                        found_bytes = Some(v);
+                                    }
+                                } else {
+                                    found_bytes = view
+                                        .get(ACCOUNT_TRIE_NODES, target)?
+                                        .map(Vec::into_boxed_slice);
                                 }
                             }
                             let Some(rlp) = found_bytes.filter(|b| !b.is_empty()) else {

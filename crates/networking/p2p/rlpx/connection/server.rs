@@ -1738,7 +1738,9 @@ where
                 }),
             )
             .await?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(3))
+                .unwrap_or_else(tokio::time::Instant::now);
             loop {
                 match tokio::time::timeout_at(deadline, receive(stream)).await {
                     Ok(Some(Ok(Message::UpgradeStatus(peer_upgrade)))) => {

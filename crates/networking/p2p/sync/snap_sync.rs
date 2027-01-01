@@ -6434,6 +6434,8 @@ async fn snap1_download_and_heal(
             .await
             .is_ok_and(|files| files.is_empty());
     let temp_accounts_absent = !crate::utils::get_rocksdb_temp_accounts_dir(datadir).exists();
+    let building_marker_absent =
+        !crate::utils::get_rocksdb_account_trie_building_marker(datadir).exists();
     let genesis_state_root = state_store
         .get_block_header(0)?
         .map(|h| h.state_root)
@@ -6442,6 +6444,7 @@ async fn snap1_download_and_heal(
         && !state_store.is_inline_merkle_v2()
         && snapshots_empty
         && temp_accounts_absent
+        && building_marker_absent
         && state_store
             .get_header_download_checkpoint()
             .await?
@@ -6772,6 +6775,7 @@ async fn snap1_download_and_heal(
     let mut storage_heal_cursor = H256::zero();
     let mut phase3_partition_cursor = H256::zero();
     let mut phase3_bulk_attempts: HashMap<H256, u8> = HashMap::new();
+    let mut phase3_saved_intervals: HashMap<H256, Vec<(H256, H256)>> = HashMap::new();
     let mut bulk_escalated_mega: HashSet<H256> = HashSet::new();
     let mut prev_heal_converged_to_mega = false;
     let mut last_phase3_healed_root: Option<H256> = None;
@@ -6891,6 +6895,7 @@ async fn snap1_download_and_heal(
         // Route empty-local-storage / incomplete-bulk contracts in `healed_accounts` through fast
         // `GetStorageRanges` with their freshly healed `storage_root` instead of slow `GetTrieNodes`.
         phase3_bulk_attempts.retain(|acct, _| storage_accounts.healed_accounts.contains(acct));
+        phase3_saved_intervals.retain(|acct, _| storage_accounts.healed_accounts.contains(acct));
         if !storage_accounts.healed_accounts.is_empty()
             && route_rocksdb_empty_healed_to_bulk_ranges(
                 peers,
@@ -6899,6 +6904,7 @@ async fn snap1_download_and_heal(
                 &mut storage_accounts,
                 &mut phase3_partition_cursor,
                 &mut phase3_bulk_attempts,
+                &mut phase3_saved_intervals,
                 &cycle_barrier,
             )
             .await?
@@ -6935,6 +6941,7 @@ async fn snap1_download_and_heal(
                 );
                 for acct in to_escalate {
                     bulk_escalated_mega.insert(acct);
+                    phase3_saved_intervals.remove(&acct);
                     storage_accounts.mega_healed_accounts.remove(&acct);
                     storage_accounts.healed_accounts.remove(&acct);
                     storage_accounts.incomplete_bulk_accounts.remove(&acct);
@@ -7014,12 +7021,11 @@ async fn run_rocksdb_storage_ranges_until_drained(
     initial_healed_state_root: Option<H256>,
     mut storage_range_request_attempts: u64,
 ) -> Result<(), SyncError> {
-    let needs_healing = initial_healed_state_root != Some(pivot_header.state_root);
     let mut consecutive_no_progress_rounds = 0u32;
     let mut last_round_progressed = false;
     let mut state_leafs_healed = 0_u64;
     let mut last_healed_state_root: Option<H256> = initial_healed_state_root;
-    while needs_healing && last_healed_state_root.is_none()
+    while last_healed_state_root != Some(pivot_header.state_root)
         || block_is_stale(pivot_header)
         || !storage_accounts.accounts_with_storage_root.is_empty()
     {
@@ -7196,9 +7202,11 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     storage_accounts: &mut AccountStorageRoots,
     partition_cursor: &mut H256,
     bulk_attempts: &mut HashMap<H256, u8>,
+    saved_intervals: &mut HashMap<H256, Vec<(H256, H256)>>,
     cycle_barrier: &Arc<tokio::sync::RwLock<()>>,
 ) -> Result<bool, SyncError> {
     const MAX_INCOMPLETE_WAVE: usize = 4_096;
+    type IncompleteClassifyBatch = (Vec<H256>, Vec<(H256, H256)>);
 
     storage_accounts
         .incomplete_bulk_accounts
@@ -7219,7 +7227,7 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     }
     ring.sort_unstable();
     let split = ring.partition_point(|h| *h < *partition_cursor);
-    let rot = split % ring.len();
+    let rot = split.checked_rem(ring.len()).unwrap_or(0);
     if rot > 0 {
         ring.rotate_left(rot);
     }
@@ -7231,8 +7239,8 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     let state_root = pivot_header.state_root;
     let store_clone = state_store.clone();
     let read_guard = cycle_barrier.clone().read_owned().await;
-    let (retire_empty, check_disk): (Vec<H256>, Vec<(H256, H256)>) = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<H256>, Vec<(H256, H256)>), SyncError> {
+    let (retire_empty, check_disk): IncompleteClassifyBatch = tokio::task::spawn_blocking(
+        move || -> Result<IncompleteClassifyBatch, SyncError> {
             use rayon::prelude::*;
             let _guard = read_guard;
             let trie = store_clone.open_locked_state_trie(state_root)?;
@@ -7269,7 +7277,8 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
         storage_accounts.healed_accounts.remove(&acc);
         storage_accounts.incomplete_bulk_accounts.remove(&acc);
         storage_accounts.verified_storage_roots.remove(&acc);
-        pruned_count += 1;
+        saved_intervals.remove(&acc);
+        pruned_count = pruned_count.saturating_add(1);
     }
 
     let mut unverified_pairs = Vec::with_capacity(check_disk.len());
@@ -7278,8 +7287,9 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
         if storage_accounts.is_verified_for_root(acc, sroot) {
             storage_accounts.healed_accounts.remove(&acc);
             storage_accounts.incomplete_bulk_accounts.remove(&acc);
+            saved_intervals.remove(&acc);
             storage_accounts.record_reused_storage();
-            reused_count += 1;
+            reused_count = reused_count.saturating_add(1);
         } else {
             unverified_pairs.push((acc, sroot));
         }
@@ -7303,9 +7313,10 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
             if is_complete {
                 storage_accounts.healed_accounts.remove(&acc);
                 storage_accounts.incomplete_bulk_accounts.remove(&acc);
+                saved_intervals.remove(&acc);
                 storage_accounts.verified_storage_roots.insert(acc, sroot);
                 storage_accounts.record_reused_storage();
-                reused_count += 1;
+                reused_count = reused_count.saturating_add(1);
             } else {
                 bulk_wave.push((acc, sroot));
             }
@@ -7331,9 +7342,10 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     for (acc, sroot) in bulk_wave {
         storage_accounts.healed_accounts.remove(&acc);
         storage_accounts.incomplete_bulk_accounts.remove(&acc);
+        let resume_intervals = saved_intervals.remove(&acc).unwrap_or_default();
         storage_accounts
             .accounts_with_storage_root
-            .insert(acc, (Some(sroot), Vec::new()));
+            .insert(acc, (Some(sroot), resume_intervals));
         let tries = bulk_attempts.entry(acc).or_insert(0);
         *tries = tries.saturating_add(1);
         dispatched.push(acc);
@@ -7352,23 +7364,23 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     .await?;
 
     let went_stale = block_is_stale(pivot_header);
-    let leftover: Vec<(H256, bool)> = storage_accounts
-        .accounts_with_storage_root
-        .iter()
-        .map(|(&acct, (_, intervals))| (acct, !intervals.is_empty()))
-        .collect();
-    let mut untouched_leftover: HashSet<H256> = HashSet::new();
-    for (acct, had_intervals) in leftover {
-        storage_accounts.accounts_with_storage_root.remove(&acct);
+    let leftover: Vec<(H256, Vec<(H256, H256)>)> =
+        std::mem::take(&mut storage_accounts.accounts_with_storage_root)
+            .into_iter()
+            .map(|(acct, (_, intervals))| (acct, intervals))
+            .collect();
+    let mut retryable_leftover: HashSet<H256> = HashSet::new();
+    for (acct, intervals) in leftover {
+        retryable_leftover.insert(acct);
+        if !intervals.is_empty() {
+            saved_intervals.insert(acct, intervals);
+        }
         storage_accounts.healed_accounts.insert(acct);
         storage_accounts.incomplete_bulk_accounts.insert(acct);
-        if !had_intervals {
-            untouched_leftover.insert(acct);
-        }
     }
     if went_stale && (round_stats.slots_downloaded > 0 || round_stats.accounts_completed > 0) {
         for acct in dispatched {
-            if untouched_leftover.contains(&acct)
+            if retryable_leftover.contains(&acct)
                 && let Some(tries) = bulk_attempts.get_mut(&acct)
             {
                 *tries = tries.saturating_sub(1);
@@ -10469,6 +10481,7 @@ async fn insert_accounts(
     let file_paths = async_fs::read_dir_paths(account_state_snapshots_dir).await?;
     let snap_dir = account_state_snapshots_dir.to_path_buf();
     let temp_dir = get_rocksdb_temp_accounts_dir(datadir);
+    let building_marker = crate::utils::get_rocksdb_account_trie_building_marker(datadir);
     let db_path = temp_dir.clone();
     let cancel_inner = cancel.clone();
     // P1-1: Hold `cycle_guard` on the blocking thread all the way through `remove_dir_all` so
@@ -10513,6 +10526,7 @@ async fn insert_accounts(
                     }
                 }
             });
+        let _ = std::fs::write(&building_marker, b"1");
         let root = trie_from_sorted_accounts_wrap(trie.db(), &mut entries)
             .map_err(SyncError::TrieGenerationError)?;
         drop(entries);
@@ -10537,6 +10551,7 @@ async fn insert_accounts(
                     "failed to remove rocksdb temp accounts dir: {e}"
                 )))
             })?;
+            let _ = std::fs::remove_file(&building_marker);
         }
         Ok(root)
     })

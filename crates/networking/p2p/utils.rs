@@ -41,6 +41,12 @@ pub fn public_key_from_signing_key(signer: &SecretKey) -> H512 {
     H512::from_slice(&encoded[1..])
 }
 
+/// Durable marker written while Phase 1 RocksDB account-trie construction (`insert_accounts`)
+/// is in progress so a mid-build crash can never be mistaken for a completed account trie on resume.
+pub fn get_rocksdb_account_trie_building_marker(datadir: &Path) -> PathBuf {
+    datadir.join("rocksdb_account_trie_building")
+}
+
 /// Deletes the snap folders needed for downloading the leaves during the initial
 /// step of snap sync using shutdown-cancellable, no-follow directory-handle traversal.
 pub fn delete_leaves_folder_cancellable(
@@ -51,6 +57,28 @@ pub fn delete_leaves_folder_cancellable(
         get_account_state_snapshots_dir(datadir),
         get_account_storages_snapshots_dir(datadir),
         get_code_hashes_snapshots_dir(datadir),
+        #[cfg(feature = "rocksdb")]
+        get_rocksdb_temp_accounts_dir(datadir),
+        #[cfg(feature = "rocksdb")]
+        get_rocksdb_temp_storage_dir(datadir),
+    ];
+    for dir in dirs {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = ethrex_storage::remove_dir_all_cancellable_nofollow(dir, || cancel.is_cancelled());
+    }
+}
+
+/// Like [`delete_leaves_folder_cancellable`], but preserves `code_hashes_snapshots` and the
+/// Phase 1 account-trie building marker when resuming a RocksDB `snap/1` sync cycle.
+pub fn delete_leaves_folder_preserving_code_hashes_cancellable(
+    datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let dirs: &[PathBuf] = &[
+        get_account_state_snapshots_dir(datadir),
+        get_account_storages_snapshots_dir(datadir),
         #[cfg(feature = "rocksdb")]
         get_rocksdb_temp_accounts_dir(datadir),
         #[cfg(feature = "rocksdb")]

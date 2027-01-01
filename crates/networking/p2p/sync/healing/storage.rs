@@ -197,17 +197,6 @@ impl Ord for DepthOrderedRequest {
 /// We receive a list of the counts that we want to save, we heal by chunks of accounts.
 /// We assume these accounts are not empty hash tries, but may or may not have their
 /// Algorithmic rules:
-/// - If a nodehash is present in the db, it and all of its children are present in the db
-/// - If we are missing a node, we queue to download them.
-/// - When a node is downloaded:
-///    - if it has no missing children, we store it in the db
-///    - if the node has missing children, we store it in our healing_queue, which is preserved between calls
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::expect_used,
-    clippy::too_many_arguments
-)]
 /// Target number of concurrently active Fast/Medium contracts (`<= MEGA_CONTRACT_NODE_THRESHOLD`
 /// expanded nodes) kept in flight so newly modified 1-to-10-slot contracts sweep at thousands of
 /// contracts per second without ever backing up behind mega-contracts.
@@ -238,7 +227,18 @@ const MAX_RESPONSES_PER_DRAIN_BATCH: usize = 32;
 /// leaves are durably committed frequently inside fast-block pivot windows (e.g. BSC 50s).
 const STORAGE_HEAL_WRITE_FLUSH_NODES: usize = 10_000;
 
-#[allow(dead_code, clippy::too_many_arguments)]
+/// - If a nodehash is present in the db, it and all of its children are present in the db
+/// - If we are missing a node, we queue to download them.
+/// - When a node is downloaded:
+///    - if it has no missing children, we store it in the db
+///    - if the node has missing children, we store it in our healing_queue, which is preserved between calls
+#[allow(
+    dead_code,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::too_many_arguments
+)]
 pub async fn heal_storage_trie_with_barrier(
     state_root: H256,
     storage_accounts: &mut AccountStorageRoots,
@@ -707,7 +707,7 @@ pub async fn heal_storage_trie_with_cursor(
                     continue;
                 }
             }
-            return Ok(true);
+            return Ok(storage_accounts.healed_accounts.is_empty());
         }
 
         if is_stale {
@@ -1232,7 +1232,7 @@ fn build_rotated_healed_ring(healed_accounts: &HashSet<H256>, cursor: H256) -> V
     ring.sort_unstable();
     if !ring.is_empty() {
         let split = ring.partition_point(|h| *h < cursor);
-        let rot = split % ring.len();
+        let rot = split.checked_rem(ring.len()).unwrap_or(0);
         if rot > 0 {
             ring.rotate_left(rot);
         }
@@ -1373,8 +1373,10 @@ fn get_initial_downloads_batch(
             .min(remaining_inspect);
         let mut candidates: Vec<H256> = Vec::with_capacity(take_cap);
         while candidates.len() < take_cap && *ring_idx < ordered_ring.len() {
-            let acc = ordered_ring[*ring_idx];
-            *ring_idx += 1;
+            let Some(&acc) = ordered_ring.get(*ring_idx) else {
+                break;
+            };
+            *ring_idx = ring_idx.saturating_add(1);
             *heal_cursor = acc;
             if !account_paths.healed_accounts.contains(&acc)
                 || account_paths.mega_healed_accounts.contains(&acc)

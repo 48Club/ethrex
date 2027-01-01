@@ -581,8 +581,8 @@ impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
     /// height names the block `handle_typed` reads the transaction from, and its result is
     /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// way, falls through to `handle_typed` (which reads directly from `self.block`) without
+    /// populating `result_cache`, avoiding side-fork cache pollution.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -2468,6 +2468,7 @@ mod non_canonical_tx_by_block_hash_tests {
 
         let canon_tx = signed_legacy_tx(0, 111);
         let side_tx = signed_legacy_tx(0, 222);
+        let side_tx_2 = signed_legacy_tx(1, 333);
 
         let canon_block = Block::new(
             BlockHeader {
@@ -2492,7 +2493,7 @@ mod non_canonical_tx_by_block_hash_tests {
                 ..Default::default()
             },
             BlockBody {
-                transactions: vec![side_tx.clone()],
+                transactions: vec![side_tx.clone(), side_tx_2],
                 ommers: Vec::new(),
                 withdrawals: Some(Vec::new()),
             },
@@ -2539,5 +2540,13 @@ mod non_canonical_tx_by_block_hash_tests {
             got_raw,
             format!("0x{}", hex::encode(side_tx.encode_canonical_to_vec()))
         );
+
+        let got_count = block::GetBlockTransactionCountRequest {
+            block: BlockIdentifierOrHash::Hash(side_hash),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(got_count, Some("0x2".to_string()));
     }
 }

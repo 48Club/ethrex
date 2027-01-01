@@ -1003,6 +1003,10 @@ impl RpcApiContext {
     }
 }
 
+/// Boxed future returned by [`CustomRpcHandler::handle`].
+pub type CustomRpcFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>>;
+
 /// Extension hook allowing downstream clients (such as `ethrex-bsc`) to intercept, enrich,
 /// or add custom JSON-RPC namespaces (`parlia_*`, `miner_*`, BSC `eth_*` extensions, etc.)
 /// before built-in dispatch.
@@ -1027,9 +1031,7 @@ pub trait CustomRpcHandler: Send + Sync {
         &'a self,
         req: &'a RpcRequest,
         context: &'a RpcApiContext,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>,
-    >;
+    ) -> CustomRpcFuture<'a>;
 
     /// Optional separate namespace allowlist for WebSocket connections (`--ws.api`).
     /// When `None`, WebSocket connections inherit `RpcApiContext::allowed_namespaces`.

@@ -766,11 +766,52 @@ impl Syncer {
         // unguarded filesystem deletion into the next cycle's staging initialization.
         wait_for_snap_cycle_barrier(&self.datadir).await;
         let cleanup_guard = snap_cycle_barrier(&self.datadir).read_owned().await;
+        let acc_snap_dir = crate::utils::get_account_state_snapshots_dir(&self.datadir);
+        let had_account_snapshots = std::fs::read_dir(&acc_snap_dir)
+            .ok()
+            .is_some_and(|mut d| d.next().is_some());
+        #[cfg(feature = "rocksdb")]
+        let had_temp_accounts = crate::utils::get_rocksdb_temp_accounts_dir(&self.datadir).exists();
+        #[cfg(not(feature = "rocksdb"))]
+        let had_temp_accounts = false;
+        let building_marker = crate::utils::get_rocksdb_account_trie_building_marker(&self.datadir);
+        if !store.is_inline_merkle_v2() && (had_account_snapshots || had_temp_accounts) {
+            let _ = std::fs::create_dir_all(&self.datadir);
+            let _ = std::fs::write(&building_marker, b"1");
+        }
+        let skip_start_env = std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty());
+        let genesis_state_root = store
+            .get_block_header(0)
+            .ok()
+            .flatten()
+            .map(|h| h.state_root)
+            .unwrap_or(*ethrex_common::constants::EMPTY_TRIE_HASH);
+        let preserve_code_hashes_for_rocksdb_resume = !skip_start_env
+            && !store.is_inline_merkle_v2()
+            && !had_account_snapshots
+            && !had_temp_accounts
+            && !building_marker.exists()
+            && store
+                .get_header_download_checkpoint()
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            && store
+                .has_non_genesis_account_trie(genesis_state_root)
+                .unwrap_or(false);
         let datadir_for_cleanup = self.datadir.clone();
         let cleanup_cancel = self.cancel_token.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _guard = cleanup_guard;
-            delete_leaves_folder_cancellable(&datadir_for_cleanup, &cleanup_cancel);
+            if preserve_code_hashes_for_rocksdb_resume {
+                crate::utils::delete_leaves_folder_preserving_code_hashes_cancellable(
+                    &datadir_for_cleanup,
+                    &cleanup_cancel,
+                );
+            } else {
+                delete_leaves_folder_cancellable(&datadir_for_cleanup, &cleanup_cancel);
+            }
         })
         .await;
         METRICS.enable().await;
