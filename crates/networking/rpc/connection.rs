@@ -189,9 +189,17 @@ pub(crate) async fn run_connection<T, R, RF, O, E, D, DF>(
         }
     }
 
-    if let Some(ws) = &context.ws {
-        for id in subscription_ids {
-            let _ = ws.subscription_manager.unsubscribe(id).await;
+    for id in subscription_ids {
+        let mut removed = false;
+        if let Some(ws) = &context.ws {
+            removed = ws
+                .subscription_manager
+                .unsubscribe(id.clone())
+                .await
+                .unwrap_or(false);
+        }
+        if !removed && let Some(custom) = &context.custom_rpc_handler {
+            let _ = custom.handle_unsubscribe(&id, context).await;
         }
     }
 }

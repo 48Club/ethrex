@@ -1070,6 +1070,31 @@ pub trait CustomRpcHandler: Send + Sync {
     fn rpc_evm_timeout(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// Optional hook for downstream clients to handle custom `eth_subscribe` types
+    /// (e.g. BSC `"newVotes"`, `"newFinalizedHeaders"`, `"transactionReceipts"`).
+    /// Returning `Some(Ok(Value::String(sub_id)))` registers `sub_id` on this WebSocket
+    /// connection and sends pre-formatted JSON-RPC `eth_subscription` notification strings
+    /// through `out_tx`.
+    fn handle_subscribe<'a>(
+        &'a self,
+        _sub_type: &'a str,
+        _params: &'a [Box<serde_json::value::RawValue>],
+        _context: &'a RpcApiContext,
+        _out_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> CustomRpcFuture<'a> {
+        Box::pin(async { None })
+    }
+
+    /// Optional hook to cancel a custom subscription created by [`Self::handle_subscribe`].
+    /// Returns `true` if `sub_id` was owned and removed by the custom handler.
+    fn handle_unsubscribe<'a>(
+        &'a self,
+        _sub_id: &'a str,
+        _context: &'a RpcApiContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { false })
+    }
 }
 
 /// The pool engine behind `quote_*`, if `--quote.pairs` is set.
@@ -4889,6 +4914,26 @@ pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
             .await?
         }
         other => {
+            if let Some(custom) = &context.custom_rpc_handler
+                && let Some(res) = custom
+                    .handle_subscribe(
+                        other,
+                        params.get(1..).unwrap_or(&[]),
+                        context,
+                        out_tx.others().clone(),
+                    )
+                    .await
+            {
+                let val = res?;
+                let id = val
+                    .as_str()
+                    .ok_or_else(|| {
+                        RpcErr::Internal("custom subscription must return string ID".to_string())
+                    })?
+                    .to_string();
+                subscription_ids.push(id.clone());
+                return Ok(Value::String(id));
+            }
             return Err(RpcErr::BadParams(format!(
                 "Unsupported subscription type: {other}"
             )));
@@ -4991,14 +5036,18 @@ pub async fn handle_eth_unsubscribe(
         return Ok(Value::Bool(false));
     };
 
-    let removed = if let Some(ref ws) = context.ws {
+    let mut removed = if let Some(ref ws) = context.ws {
         ws.subscription_manager
-            .unsubscribe(sub_id)
+            .unsubscribe(sub_id.clone())
             .await
             .unwrap_or(false)
     } else {
         false
     };
+
+    if !removed && let Some(ref custom) = context.custom_rpc_handler {
+        removed = custom.handle_unsubscribe(&sub_id, context).await;
+    }
 
     if removed {
         subscription_ids.swap_remove(pos);
@@ -10302,5 +10351,129 @@ mod tests {
             check_origin(Some(&allowed), "https://evil.example").await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn custom_rpc_handler_subscribe_notify_and_unsubscribe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        struct MockSubHandler {
+            unsub_count: Arc<AtomicUsize>,
+        }
+
+        impl CustomRpcHandler for MockSubHandler {
+            fn handle<'a>(
+                &'a self,
+                _req: &'a RpcRequest,
+                _context: &'a RpcApiContext,
+            ) -> CustomRpcFuture<'a> {
+                Box::pin(async { None })
+            }
+
+            fn handle_subscribe<'a>(
+                &'a self,
+                sub_type: &'a str,
+                params: &'a [Box<serde_json::value::RawValue>],
+                _context: &'a RpcApiContext,
+                out_tx: mpsc::Sender<String>,
+            ) -> CustomRpcFuture<'a> {
+                let sub_type = sub_type.to_string();
+                let has_extra = !params.is_empty();
+                Box::pin(async move {
+                    if sub_type != "customFeed" {
+                        return None;
+                    }
+                    if has_extra {
+                        return Some(Err(RpcErr::BadParams("no extra params".into())));
+                    }
+                    let _ = out_tx
+                        .send(r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xcustom1","result":"ok"}}"#.to_string())
+                        .await;
+                    Some(Ok(Value::String("0xcustom1".to_string())))
+                })
+            }
+
+            fn handle_unsubscribe<'a>(
+                &'a self,
+                sub_id: &'a str,
+                _context: &'a RpcApiContext,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+                let owned = sub_id == "0xcustom1";
+                let count = self.unsub_count.clone();
+                Box::pin(async move {
+                    if owned {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    owned
+                })
+            }
+        }
+
+        let unsub_count = Arc::new(AtomicUsize::new(0));
+        let storage = crate::test_utils::setup_store().await;
+        let mut ctx = default_context_with_storage(storage.clone()).await;
+        let sub_mgr = crate::SubscriptionManager::spawn_with_extension(storage, None);
+        ctx.ws = Some(WebSocketConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            subscription_manager: sub_mgr,
+        });
+        ctx.custom_rpc_handler = Some(Arc::new(MockSubHandler {
+            unsub_count: unsub_count.clone(),
+        }));
+
+        let (heads_tx, _heads_rx) = mpsc::channel(8);
+        let (others_tx, mut others_rx) = mpsc::channel(8);
+        struct TestSinks {
+            heads: mpsc::Sender<String>,
+            others: mpsc::Sender<String>,
+        }
+        impl NotificationSinks for TestSinks {
+            fn new_heads(&self) -> &mpsc::Sender<String> {
+                &self.heads
+            }
+            fn others(&self) -> &mpsc::Sender<String> {
+                &self.others
+            }
+        }
+        let sinks = TestSinks {
+            heads: heads_tx,
+            others: others_tx,
+        };
+        let mut sub_ids = Vec::new();
+
+        let sub_req: RpcRequest = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["customFeed"]}"#,
+        )
+        .unwrap();
+        let id_val = handle_eth_subscribe(&sub_req, &ctx, &sinks, &mut sub_ids)
+            .await
+            .unwrap();
+        assert_eq!(id_val, Value::String("0xcustom1".to_string()));
+        assert_eq!(sub_ids, vec!["0xcustom1".to_string()]);
+        let notif = others_rx.try_recv().unwrap();
+        assert!(notif.contains(r#""subscription":"0xcustom1""#));
+
+        // Unknown subscription still returns BadParams.
+        let bad_req: RpcRequest = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["unknownSub"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            handle_eth_subscribe(&bad_req, &ctx, &sinks, &mut sub_ids).await,
+            Err(RpcErr::BadParams(_))
+        ));
+
+        // Unsubscribe delegates to custom handler and removes from `sub_ids`.
+        let unsub_req: RpcRequest = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_unsubscribe","params":["0xcustom1"]}"#,
+        )
+        .unwrap();
+        let removed = handle_eth_unsubscribe(&unsub_req, &ctx, &mut sub_ids)
+            .await
+            .unwrap();
+        assert_eq!(removed, Value::Bool(true));
+        assert!(sub_ids.is_empty());
+        assert_eq!(unsub_count.load(Ordering::Relaxed), 1);
     }
 }

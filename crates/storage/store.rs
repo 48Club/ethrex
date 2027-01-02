@@ -5827,6 +5827,31 @@ impl Store {
         tx.commit()
     }
 
+    /// Read arbitrary bytes stored under `key` in `MISC_VALUES`.
+    pub fn get_misc_bytes(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let view = self.backend.begin_read()?;
+        view.get(MISC_VALUES, key)
+    }
+
+    /// Atomically apply a batch of puts and deletes against `MISC_VALUES`.
+    pub fn write_misc_batch(
+        &self,
+        puts: &[(Vec<u8>, Vec<u8>)],
+        deletes: &[Vec<u8>],
+    ) -> Result<(), StoreError> {
+        if puts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.backend.begin_write()?;
+        for (k, v) in puts {
+            tx.put(MISC_VALUES, k, v)?;
+        }
+        for k in deletes {
+            tx.delete(MISC_VALUES, k)?;
+        }
+        tx.commit()
+    }
+
     /// Retrieve cumulative total difficulty for `block_hash`, walking un-persisted buffered/recent
     /// ancestors back to the nearest persisted ancestor (or genesis) and persisting intermediate
     /// results so subsequent lookups are O(1).
@@ -50559,5 +50584,35 @@ mod durable_head_tests {
             store.flatkeyvalue_fully_generated().unwrap(),
             "disabled flatkeyvalue without marker must report fully generated"
         );
+    }
+
+    #[test]
+    fn write_misc_batch_and_get_misc_bytes_roundtrip() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        assert_eq!(store.get_misc_bytes(b"df:a").unwrap(), None);
+
+        store
+            .write_misc_batch(
+                &[
+                    (b"df:a".to_vec(), b"v1".to_vec()),
+                    (b"df:b".to_vec(), b"v2".to_vec()),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(store.get_misc_bytes(b"df:a").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(store.get_misc_bytes(b"df:b").unwrap(), Some(b"v2".to_vec()));
+
+        store
+            .write_misc_batch(&[(b"df:a".to_vec(), b"v1-new".to_vec())], &[b"df:b".to_vec()])
+            .unwrap();
+        assert_eq!(
+            store.get_misc_bytes(b"df:a").unwrap(),
+            Some(b"v1-new".to_vec())
+        );
+        assert_eq!(store.get_misc_bytes(b"df:b").unwrap(), None);
+
+        // Empty batch is a no-op.
+        store.write_misc_batch(&[], &[]).unwrap();
     }
 }
