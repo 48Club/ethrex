@@ -1702,7 +1702,7 @@ async fn validate_ancestors(
 /// `--authrpc.max-inflight-body-size` after the raw HTTP body is dropped.
 pub(crate) fn retained_id_bytes(id: &RpcRequestId) -> usize {
     match id {
-        RpcRequestId::Number(_) => 0,
+        RpcRequestId::Number(_) | RpcRequestId::Signed(_) | RpcRequestId::Float(_) | RpcRequestId::Null => 0,
         RpcRequestId::String(s) => s.capacity(),
     }
 }

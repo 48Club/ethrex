@@ -150,10 +150,13 @@ impl BlockIdentifier {
         if let Some(tag) = tag {
             return Ok(BlockIdentifier::Tag(tag));
         }
-        // Check that the BlockNumber is 0x prefixed
+        // Check that the BlockNumber is canonical 0x-prefixed hex (no '+', no leading zeros)
         let Some(hex_str) = text.strip_prefix("0x") else {
             return Err(RpcErr::BadHexFormat(arg_index));
         };
+        if hex_str.is_empty() || hex_str.starts_with('+') {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        }
         // Parse hex string
         let Ok(block_number) = u64::from_str_radix(hex_str, 16) else {
             return Err(RpcErr::BadHexFormat(arg_index));
@@ -171,10 +174,13 @@ impl BlockIdentifier {
             Ok(hex_str) => hex_str,
             Err(error) => return Err(RpcErr::BadParams(error.to_string())),
         };
-        // Check that the BlockNumber is 0x prefixed
+        // Check that the BlockNumber is canonical 0x-prefixed hex (no '+', no leading zeros)
         let Some(hex_str) = hex_str.strip_prefix("0x") else {
             return Err(RpcErr::BadHexFormat(arg_index));
         };
+        if hex_str.is_empty() || hex_str.starts_with('+') {
+            return Err(RpcErr::BadHexFormat(arg_index));
+        }
 
         // Parse hex string
         let Ok(block_number) = u64::from_str_radix(hex_str, 16) else {

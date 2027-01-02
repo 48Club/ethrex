@@ -7,8 +7,28 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{rpc::RpcApiContext, types::transaction::RpcTransaction, utils::RpcErr};
 
-/// Maps account sender to its transactions indexed by nonce
-type MempoolContentEntry = HashMap<Address, HashMap<u64, RpcTransaction>>;
+fn format_eip55_address(addr: Address) -> String {
+    let lower = hex::encode(addr.as_bytes());
+    let hash = ethrex_crypto::keccak::keccak_hash(lower.as_bytes());
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (i, ch) in lower.chars().enumerate() {
+        let nibble = if i % 2 == 0 {
+            hash[i / 2] >> 4
+        } else {
+            hash[i / 2] & 0x0f
+        };
+        if ch.is_ascii_alphabetic() && nibble >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Maps account sender (EIP-55 checksummed hex) to its transactions indexed by nonce
+type MempoolContentEntry = HashMap<String, HashMap<u64, RpcTransaction>>;
 
 /// Full content of the mempool
 /// Transactions are grouped by sender and indexed by nonce
@@ -32,7 +52,7 @@ pub struct MempoolContentFrom {
     pub queued: MempoolContentByNonce,
 }
 
-type MempoolInspectEntry = HashMap<Address, HashMap<u64, String>>;
+type MempoolInspectEntry = HashMap<String, HashMap<u64, String>>;
 
 #[derive(Serialize, Deserialize)]
 pub struct MempoolInspect {
@@ -47,7 +67,7 @@ pub fn content(context: RpcApiContext) -> Result<Value, RpcErr> {
     let mut mempool_content = MempoolContentEntry::new();
     for tx in transactions {
         let sender_entry = mempool_content
-            .entry(tx.sender(&NativeCrypto)?)
+            .entry(format_eip55_address(tx.sender(&NativeCrypto)?))
             .or_default();
         sender_entry.insert(tx.nonce(), RpcTransaction::build(tx, None, None, None)?);
     }
@@ -124,7 +144,7 @@ pub fn inspect(context: RpcApiContext) -> Result<Value, RpcErr> {
             ),
         };
         pending
-            .entry(sender)
+            .entry(format_eip55_address(sender))
             .or_default()
             .insert(tx.nonce(), summary);
     }

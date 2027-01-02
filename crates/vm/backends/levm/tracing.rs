@@ -71,11 +71,11 @@ impl LEVM {
             .into_iter()
             .enumerate()
         {
-            if let Some(custom) = db.custom_precompiles.clone() {
-                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
-            }
             if stop_index.is_some_and(|stop| stop == index) {
                 break;
+            }
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
             }
             check_cancel(cancel)?;
 
@@ -90,12 +90,14 @@ impl LEVM {
             )?;
         }
 
-        // Process withdrawals only if the whole block has been executed.
-        if stop_index.is_none()
-            && let Some(withdrawals) = &block.body.withdrawals
-        {
-            Self::process_withdrawals(db, withdrawals)?;
-        };
+        if stop_index.is_none() {
+            if let Some(custom) = db.custom_precompiles.clone() {
+                custom.on_after_replay_block(db, block)?;
+            }
+            if let Some(withdrawals) = &block.body.withdrawals {
+                Self::process_withdrawals(db, withdrawals)?;
+            }
+        }
 
         Ok(())
     }
@@ -607,6 +609,9 @@ impl LEVM {
             log_index_base = next_log_index;
             traces.push((tx.hash(crypto), trace));
         }
+        if let Some(custom) = db.custom_precompiles.clone() {
+            custom.on_after_replay_block(db, block)?;
+        }
         Ok(traces)
     }
 
@@ -658,6 +663,9 @@ impl LEVM {
                 None,
             )?;
             traces.push((tx.hash(crypto), trace));
+        }
+        if let Some(custom) = db.custom_precompiles.clone() {
+            custom.on_after_replay_block(db, block)?;
         }
         Ok(traces)
     }
@@ -714,6 +722,9 @@ impl LEVM {
             }
             let trace = Self::run_opcode_trace(db, env, tx, cfg.clone(), vm_type, crypto, cancel)?;
             traces.push((tx.hash(crypto), trace));
+        }
+        if let Some(custom) = db.custom_precompiles.clone() {
+            custom.on_after_replay_block(db, block)?;
         }
         Ok(traces)
     }

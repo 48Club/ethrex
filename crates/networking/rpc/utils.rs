@@ -401,8 +401,20 @@ impl RpcNamespace {
 pub enum RpcRequestId {
     /// Numeric request ID.
     Number(u64),
+    /// Negative integer request ID.
+    Signed(i64),
+    /// Floating-point numeric request ID.
+    Float(serde_json::Number),
     /// String request ID.
     String(String),
+    /// Null request ID (JSON-RPC 2.0 §5).
+    Null,
+}
+
+impl RpcRequestId {
+    pub(crate) const fn null() -> Self {
+        Self::Null
+    }
 }
 
 // Hand-written instead of derived: a derived untagged enum buffers the whole value into an
@@ -416,11 +428,29 @@ impl<'de> Deserialize<'de> for RpcRequestId {
             type Value = RpcRequestId;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a non-negative integer or a string")
+                formatter.write_str("a number, a string, or null")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcRequestId::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RpcRequestId::Null)
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
                 Ok(RpcRequestId::Number(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(RpcRequestId::Signed(value))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(RpcRequestId::Float)
+                    .ok_or_else(|| E::custom("non-finite floating-point request id"))
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -589,7 +619,8 @@ impl BorrowedRpcRequest<'_> {
 /// ```
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RpcRequest {
-    /// Request identifier, echoed back in the response.
+    /// Request identifier, echoed back in the response (`Null` for omitted notification ids).
+    #[serde(default = "RpcRequestId::null")]
     pub id: RpcRequestId,
     /// JSON-RPC version, must be "2.0".
     pub jsonrpc: String,
@@ -877,8 +908,20 @@ mod tests {
             request_with(r#""id":"abc""#).unwrap().id,
             RpcRequestId::String(id) if id == "abc"
         ));
+        assert!(matches!(
+            request_with(r#""id":-1"#).unwrap().id,
+            RpcRequestId::Signed(-1)
+        ));
+        assert!(matches!(
+            request_with(r#""id":1.5"#).unwrap().id,
+            RpcRequestId::Float(_)
+        ));
+        assert!(matches!(
+            request_with(r#""id":null"#).unwrap().id,
+            RpcRequestId::Null
+        ));
         let huge_array = vec!["0"; 100_000].join(",");
-        for id in ["-1", "1.5", "null", "{}", &format!("[{huge_array}]")] {
+        for id in ["{}", &format!("[{huge_array}]")] {
             assert!(
                 request_with(&format!(r#""id":{id}"#)).is_err(),
                 "id {id:.20} must be rejected"

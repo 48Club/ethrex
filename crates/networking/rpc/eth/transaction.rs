@@ -163,16 +163,18 @@ impl RpcHandler for CallRequest {
             )));
         }
         let block = match params.get(1) {
-            // Differentiate between missing and bad block param
-            Some(value) => Some(BlockIdentifierOrHash::parse_param(value, 1)?),
-            None => None,
+            // Differentiate between missing/null and bad block param
+            Some(value) if value.get().trim() != "null" => {
+                Some(BlockIdentifierOrHash::parse_param(value, 1)?)
+            }
+            _ => None,
         };
         let state_overrides = match params.get(2) {
-            Some(value) if value.get() != "null" => Some(serde_json::from_str(value.get())?),
+            Some(value) if value.get().trim() != "null" => Some(serde_json::from_str(value.get())?),
             _ => None,
         };
         let block_overrides = match params.get(3) {
-            Some(value) if value.get() != "null" => Some(serde_json::from_str(value.get())?),
+            Some(value) if value.get().trim() != "null" => Some(serde_json::from_str(value.get())?),
             _ => None,
         };
         Ok(CallRequest {
@@ -905,12 +907,14 @@ impl RpcHandler for CreateAccessListRequest {
             )));
         }
         let block = match params.get(1) {
-            // Differentiate between missing and bad block param
-            Some(value) => Some(BlockIdentifierOrHash::parse_param(value, 1)?),
-            None => None,
+            // Differentiate between missing/null and bad block param
+            Some(value) if value.get().trim() != "null" => {
+                Some(BlockIdentifierOrHash::parse_param(value, 1)?)
+            }
+            _ => None,
         };
         let state_overrides = match params.get(2) {
-            Some(value) if value.get() != "null" => Some(serde_json::from_str(value.get())?),
+            Some(value) if value.get().trim() != "null" => Some(serde_json::from_str(value.get())?),
             _ => None,
         };
         Ok(CreateAccessListRequest {
@@ -1181,16 +1185,18 @@ impl RpcHandler for EstimateGasRequest {
             )));
         }
         let block = match params.get(1) {
-            // Differentiate between missing and bad block param
-            Some(value) => Some(BlockIdentifierOrHash::parse_param(value, 1)?),
-            None => None,
+            // Differentiate between missing/null and bad block param
+            Some(value) if value.get().trim() != "null" => {
+                Some(BlockIdentifierOrHash::parse_param(value, 1)?)
+            }
+            _ => None,
         };
         let state_overrides = match params.get(2) {
-            Some(value) if value.get() != "null" => Some(serde_json::from_str(value.get())?),
+            Some(value) if value.get().trim() != "null" => Some(serde_json::from_str(value.get())?),
             _ => None,
         };
         let block_overrides = match params.get(3) {
-            Some(value) if value.get() != "null" => Some(serde_json::from_str(value.get())?),
+            Some(value) if value.get().trim() != "null" => Some(serde_json::from_str(value.get())?),
             _ => None,
         };
         Ok(EstimateGasRequest {
@@ -1577,6 +1583,7 @@ pub(crate) fn cap_simulation_gas(gas: u64, rpc_gas_cap: u64) -> u64 {
 /// per-transaction allowance for the block, never above the node's RPC gas cap. Every
 /// simulation RPC goes through this, so a request cannot buy an unbounded amount of memory
 /// (operand padding, memory expansion) by asking for an unbounded amount of gas.
+#[allow(dead_code)]
 pub(crate) fn simulation_gas_limit(
     requested: Option<u64>,
     header: &BlockHeader,

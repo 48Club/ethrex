@@ -506,6 +506,17 @@ pub trait CustomPrecompiles: Send + Sync {
         Ok(())
     }
 
+    /// Optional post-block hook invoked once at the end of historical block replay / `debug_trace*`
+    /// when all transactions have finished (e.g. on BSC, applying post-Feynman `at_block_begin = false`
+    /// system contract upgrades on blocks that contained zero trailing system transactions).
+    fn on_after_replay_block(
+        &self,
+        _db: &mut crate::db::gen_db::GeneralizedDatabase,
+        _block: &ethrex_common::types::Block,
+    ) -> Result<(), VMError> {
+        Ok(())
+    }
+
     /// Execute a stateless custom or fork-overridden precompile. Returning `None` delegates to
     /// standard Ethereum `execute_precompile`.
     fn execute(

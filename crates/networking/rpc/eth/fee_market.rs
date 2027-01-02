@@ -30,7 +30,7 @@ use crate::{
 use ethrex_storage::Store;
 
 // Those are some offspec constants
-const MAX_PERCENTILE_ARRAY_LEN: usize = 128;
+const MAX_PERCENTILE_ARRAY_LEN: usize = 100;
 const MAX_BLOCK_COUNT: u64 = 1024;
 
 /// Most blocks a fee history answered in place, on the async worker, from kept per-block
@@ -102,9 +102,9 @@ impl RpcHandler for FeeHistoryRequest {
                 "Wrong size reward_percentiles parameter, must be {MAX_PERCENTILE_ARRAY_LEN} at max"
             )));
         }
-        // Restric them to be monotnically increasing and in the range [0.0; 100.0]
+        // Restric them to be strictly monotonically increasing and in the range [0.0; 100.0]
         let mut ok = rp.iter().all(|a| *a >= 0.0 && *a <= 100.0);
-        ok &= rp.windows(2).all(|w| w[0] <= w[1]);
+        ok &= rp.windows(2).all(|w| w[0] < w[1]);
         if !ok {
             return Err(RpcErr::BadParams(
                 "Wrong reward_percentiles parameter".to_owned(),
@@ -782,8 +782,13 @@ async fn get_range(
         .ok_or(RpcErr::Internal(
             "Could not resolve block number".to_owned(),
         ))?;
-    // Calculate start and finish block numbers, considering finish block inclusion
-    let finish_block_num = expected_finish_block_num.min(latest_block_num);
+    // Match go-bsc (`eth/gasprice/feehistory.go:171-173`): reject requests beyond head block.
+    if expected_finish_block_num > latest_block_num {
+        return Err(RpcErr::ServerError(format!(
+            "request beyond head block: requested {expected_finish_block_num}, head {latest_block_num}"
+        )));
+    }
+    let finish_block_num = expected_finish_block_num;
     let mut start_block_num = (finish_block_num + 1).saturating_sub(block_count);
     // Rewards need bodies and receipts, so they start at the earliest block with both.
     // Header fields alone are served below it.

@@ -329,6 +329,7 @@ impl OpcodeHandler for OpSLoadHandler {
                 &mut vm.db.parent_storage_meta_store,
                 &vm.db.initial_accounts_state,
                 &vm.db.shared_base,
+                &vm.db.bad_shared_storage_cache,
                 #[cfg(feature = "rayon")]
                 &vm.db.lazy_bal,
                 &mut vm.db.storage_map_pool,
@@ -398,6 +399,7 @@ impl OpSLoadHandler {
         parent_storage_meta_store: &mut Option<std::sync::Weak<dyn crate::db::Database>>,
         initial_accounts_state: &crate::db::gen_db::CacheDB,
         shared_base: &Option<std::sync::Arc<crate::db::gen_db::CacheDB>>,
+        bad_shared_storage_cache: &Option<std::sync::Arc<rustc_hash::FxHashMap<(Address, H256), U256>>>,
         #[cfg(feature = "rayon")] lazy_bal: &Option<crate::db::gen_db::LazyBalCursor>,
         storage_map_pool: &mut crate::db::gen_db::StorageMapPool,
         tx_reads: &mut Option<crate::db::gen_db::TxReads>,
@@ -440,6 +442,7 @@ impl OpSLoadHandler {
                 parent_storage_meta_store,
                 initial_accounts_state,
                 shared_base,
+                bad_shared_storage_cache,
                 #[cfg(feature = "rayon")]
                 lazy_bal,
                 storage_map_pool,
@@ -746,6 +749,7 @@ impl OpcodeHandler for OpSStoreHandler {
                 &mut vm.db.parent_storage_meta_store,
                 &vm.db.initial_accounts_state,
                 &vm.db.shared_base,
+                &vm.db.bad_shared_storage_cache,
                 #[cfg(feature = "rayon")]
                 &vm.db.lazy_bal,
                 &mut vm.db.storage_map_pool,
@@ -902,6 +906,7 @@ impl OpSStoreHandler {
         parent_storage_meta_store: &mut Option<std::sync::Weak<dyn crate::db::Database>>,
         initial_accounts_state: &crate::db::gen_db::CacheDB,
         shared_base: &Option<std::sync::Arc<crate::db::gen_db::CacheDB>>,
+        bad_shared_storage_cache: &Option<std::sync::Arc<rustc_hash::FxHashMap<(Address, H256), U256>>>,
         #[cfg(feature = "rayon")] lazy_bal: &Option<crate::db::gen_db::LazyBalCursor>,
         storage_map_pool: &mut crate::db::gen_db::StorageMapPool,
         tx_reads: &mut Option<crate::db::gen_db::TxReads>,
@@ -942,6 +947,7 @@ impl OpSStoreHandler {
                 parent_storage_meta_store,
                 initial_accounts_state,
                 shared_base,
+                bad_shared_storage_cache,
                 #[cfg(feature = "rayon")]
                 lazy_bal,
                 storage_map_pool,

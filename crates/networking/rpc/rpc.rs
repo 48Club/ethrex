@@ -3555,7 +3555,7 @@ pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn parse_public_http_request(
     request: Request,
-) -> Result<Result<RpcRequestWrapper, serde_json::Error>, Box<Response>> {
+) -> Result<Result<RpcRequestWrapper, RpcErr>, Box<Response>> {
     let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
         Ok(Err(rejection)) => return Err(Box::new(rejection.into_response())),
@@ -3571,7 +3571,17 @@ async fn parse_public_http_request(
         }
     };
     let parsed = match std::str::from_utf8(&body) {
-        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
+        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text).map_err(|_| {
+            if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+                RpcErr::MethodError {
+                    code: -32700,
+                    message: "Parse error".to_string(),
+                    data: None,
+                }
+            } else {
+                RpcErr::InvalidRequest("Invalid Request".to_string())
+            }
+        }),
         // The rejection a `String` body gets, as before.
         Err(error) => {
             return Err(Box::new(
@@ -3598,10 +3608,17 @@ pub(crate) async fn handle_http_request(
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    json_http_response_bytes(
-        StatusCode::OK,
-        serve_public_body(&service_context, parsed).await,
-    )
+    let bytes = match parsed {
+        Ok(wrapper) => {
+            if let Some(err) = validate_batch(&wrapper) {
+                serde_json::to_vec(&err).unwrap_or_default().into()
+            } else {
+                serve_public_message(wrapper, &service_context).await
+            }
+        }
+        Err(err) => null_id_error_bytes(err).into(),
+    };
+    json_http_response_bytes(StatusCode::OK, bytes)
 }
 
 /// Serves an HTTP JSON-RPC request on a strictly read-only replica reusing the zero-clone
@@ -3634,13 +3651,14 @@ where
         Ok(parsed) => parsed,
         Err(response) => return (*response, None),
     };
-    let Ok(wrapper) = parsed else {
-        const PARSE_ERROR_JSON: &[u8] =
-            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON request body"}}"#;
-        return (
-            json_http_response(StatusCode::OK, PARSE_ERROR_JSON.to_vec()),
-            None,
-        );
+    let wrapper = match parsed {
+        Ok(wrapper) => wrapper,
+        Err(err) => {
+            return (
+                json_http_response(StatusCode::OK, null_id_error_bytes(err)),
+                None,
+            );
+        }
     };
     if let Some(err) = validate_batch(&wrapper) {
         let bytes: ResponseBytes = serde_json::to_vec(&err).unwrap_or_default().into();
@@ -3835,13 +3853,12 @@ pub(crate) async fn serve_public_body(
     parsed: Result<RpcRequestWrapper, serde_json::Error>,
 ) -> ResponseBytes {
     let Ok(wrapper) = parsed else {
-        let mut buf = Vec::with_capacity(96);
-        write_response(
-            &mut buf,
-            &RpcRequestId::String(String::new()),
-            Err::<RpcOutput, _>(RpcErr::ServerError("Invalid request body".to_string())),
-        );
-        return buf.into();
+        return null_id_error_bytes(RpcErr::MethodError {
+            code: -32700,
+            message: "Parse error".to_string(),
+            data: None,
+        })
+        .into();
     };
     if let Some(err) = validate_batch(&wrapper) {
         return serde_json::to_vec(&err).unwrap_or_default().into();
@@ -4852,6 +4869,12 @@ pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
     use crate::subscription_manager::MAX_SUBSCRIPTIONS_PER_CONNECTION;
 
     let params = req.params.as_deref().unwrap_or(&[]);
+    if params.len() > 2 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 or 2 params and {} were provided",
+            params.len()
+        )));
+    }
     let sub_type = params
         .first()
         .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
@@ -5037,6 +5060,12 @@ pub async fn handle_eth_unsubscribe(
     subscription_ids: &mut Vec<String>,
 ) -> Result<Value, RpcErr> {
     let params = req.params.as_deref().unwrap_or(&[]);
+    if params.len() != 1 {
+        return Err(RpcErr::BadParams(format!(
+            "Expected 1 param and {} were provided",
+            params.len()
+        )));
+    }
     let sub_id = params
         .first()
         .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
@@ -5837,10 +5866,40 @@ pub async fn map_net_requests(req: &RpcRequest, contex: RpcApiContext) -> Result
 pub fn map_mempool_requests(req: &RpcRequest, contex: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         // TODO: The endpoint name matches geth's endpoint for compatibility, consider changing it in the future
-        "txpool_content" => mempool::content(contex),
+        "txpool_content" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
+            mempool::content(contex)
+        }
         "txpool_contentFrom" => mempool::content_from(&req.params, contex),
-        "txpool_status" => mempool::status(contex),
-        "txpool_inspect" => mempool::inspect(contex),
+        "txpool_status" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
+            mempool::status(contex)
+        }
+        "txpool_inspect" => {
+            if let Some(params) = req.params.as_deref()
+                && !params.is_empty()
+            {
+                return Err(RpcErr::BadParams(format!(
+                    "Expected no params and {} were provided",
+                    params.len()
+                )));
+            }
+            mempool::inspect(contex)
+        }
         unknown_mempool_method => Err(RpcErr::MethodNotFound(unknown_mempool_method.to_owned())),
     }
 }

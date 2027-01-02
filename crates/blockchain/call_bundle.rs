@@ -337,6 +337,7 @@ impl Blockchain {
         let config = SimTxConfig {
             validate: true,
             trace_transfers: false,
+            blob_base_fee_override: None,
         };
         let coinbase = header.coinbase;
         let base_fee = header.base_fee_per_gas.unwrap_or_default();

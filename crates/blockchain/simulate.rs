@@ -95,6 +95,7 @@ pub struct SimBlockOverrides {
     pub prev_randao: Option<ethrex_common::H256>,
     pub base_fee_per_gas: Option<u64>,
     pub excess_blob_gas: Option<u64>,
+    pub blob_base_fee: Option<U256>,
     pub difficulty: Option<U256>,
     pub withdrawals: Vec<Withdrawal>,
     /// EIP-4788 parent beacon block root. Honored rather than refused because this
@@ -240,7 +241,7 @@ fn sanitize_blocks(
             let timestamp = prev_timestamp
                 .checked_add(SIMULATED_BLOCK_TIME)
                 .ok_or_else(|| {
-                    SimulationError::InvalidParams("block timestamp overflow".to_string())
+                    SimulationError::InvalidBlockTimestamp("block timestamp overflow".to_string())
                 })?;
             out.push(SanitizedBlock {
                 spec: SimulationBlockSpec::default(),
@@ -262,7 +263,7 @@ fn sanitize_blocks(
             None => prev_timestamp
                 .checked_add(SIMULATED_BLOCK_TIME)
                 .ok_or_else(|| {
-                    SimulationError::InvalidParams("block timestamp overflow".to_string())
+                    SimulationError::InvalidBlockTimestamp("block timestamp overflow".to_string())
                 })?,
         };
         prev_number = number;
@@ -305,20 +306,17 @@ fn make_sim_header(
 
     let base_fee_per_gas = match overrides.base_fee_per_gas {
         Some(base_fee) => Some(base_fee),
+        None if post_london && !validation => Some(0),
         None if parent.base_fee_per_gas.is_some() => {
-            if validation {
-                // The parent's own gas limit neutralizes the child-vs-parent
-                // gas-limit bound check, which geth does not apply here.
-                calculate_base_fee_per_gas(
-                    parent.gas_limit,
-                    parent.gas_limit,
-                    parent.gas_used,
-                    parent.base_fee_per_gas.unwrap_or_default(),
-                    ELASTICITY_MULTIPLIER,
-                )
-            } else {
-                Some(0)
-            }
+            // The parent's own gas limit neutralizes the child-vs-parent
+            // gas-limit bound check, which geth does not apply here.
+            calculate_base_fee_per_gas(
+                parent.gas_limit,
+                parent.gas_limit,
+                parent.gas_used,
+                parent.base_fee_per_gas.unwrap_or_default(),
+                ELASTICITY_MULTIPLIER,
+            )
         }
         None => None,
     };
@@ -1520,12 +1518,16 @@ impl Simulation<'_> {
                 budget_remaining,
                 &mut evm,
             )?;
+            let tx_sim_config = SimTxConfig {
+                blob_base_fee_override: spec.overrides.blob_base_fee,
+                ..self.sim_config
+            };
             let mut report = match evm.execute_tx_simulate_with_cancel(
                 &tx,
                 &header,
                 &mut cumulative_gas_spent,
                 sender,
-                &self.sim_config,
+                &tx_sim_config,
                 cancel_check,
             ) {
                 Ok(result) => result,
@@ -1899,6 +1901,7 @@ impl Blockchain {
             sim_config: SimTxConfig {
                 validate: request.validation,
                 trace_transfers: request.trace_transfers,
+                blob_base_fee_override: None,
             },
             cancellation,
             budget_remaining: if request.gas_cap == 0 {
@@ -2708,8 +2711,8 @@ mod state_root_tests {
         )
         .unwrap_err();
         assert!(
-            matches!(direct_err, SimulationError::InvalidParams(_)),
-            "expected InvalidParams on direct timestamp overflow, got {direct_err:?}"
+            matches!(direct_err, SimulationError::InvalidBlockTimestamp(_)),
+            "expected InvalidBlockTimestamp on direct timestamp overflow, got {direct_err:?}"
         );
 
         // Gap-block step overflow: block 1 sets time near u64::MAX, block 2 jumps number by 2.
@@ -2735,8 +2738,8 @@ mod state_root_tests {
         )
         .unwrap_err();
         assert!(
-            matches!(gap_err, SimulationError::InvalidParams(_)),
-            "expected InvalidParams on gap timestamp overflow, got {gap_err:?}"
+            matches!(gap_err, SimulationError::InvalidBlockTimestamp(_)),
+            "expected InvalidBlockTimestamp on gap timestamp overflow, got {gap_err:?}"
         );
     }
 }

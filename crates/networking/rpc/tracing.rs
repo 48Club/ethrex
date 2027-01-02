@@ -24,7 +24,7 @@ use crate::{
     },
     eth::{
         RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
-        transaction::simulation_gas_limit,
+        transaction::simulation_gas_limit_with_cap,
     },
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
@@ -1201,11 +1201,12 @@ impl RawRpcHandler for TraceCallRequest {
                 // Bounded by the node's RPC gas cap, whatever the request asks for. The header
                 // the call runs against decides the fork, and with it the default allowance.
                 let env_header = overrides.effective_header.as_ref().unwrap_or(base_header);
-                transaction.gas = Some(simulation_gas_limit(
+                transaction.gas = Some(crate::eth::transaction::simulation_gas_limit_with_cap(
                     transaction.gas,
                     env_header,
                     chain_config.fork_at(env_header.number, env_header.timestamp),
                     rpc_gas_cap,
+                    false,
                 ));
                 let json = match tracer {
                     BlockTracer::Call(config) => serialize_call_trace(
@@ -1363,11 +1364,12 @@ impl RpcHandler for TraceCallRequest {
                 .storage
                 .get_chain_config()
                 .fork_at(env_header.number, env_header.timestamp);
-            transaction.gas = Some(simulation_gas_limit(
+            transaction.gas = Some(crate::eth::transaction::simulation_gas_limit_with_cap(
                 transaction.gas,
                 env_header,
                 fork,
                 context.rpc_gas_cap,
+                false,
             ));
         }
 

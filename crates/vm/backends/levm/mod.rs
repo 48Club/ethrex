@@ -23544,11 +23544,38 @@ impl LEVM {
         trace_eth_transfers: bool,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ExecutionReport, SimulationTxError> {
+        Self::execute_tx_for_simulation_with_blob_fee_override(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            crypto,
+            validate,
+            trace_eth_transfers,
+            None,
+            cancel_check,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_tx_for_simulation_with_blob_fee_override(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        validate: bool,
+        trace_eth_transfers: bool,
+        blob_base_fee_override: Option<U256>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ExecutionReport, SimulationTxError> {
         refresh_custom_precompiles_for_header(db, block_header);
         let chain_config = db.store.get_chain_config().map_err(VMError::from)?;
         let config = EVMConfig::new_from_chain_config(&chain_config, block_header);
-        let base_blob_fee_per_gas =
-            get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?;
+        let base_blob_fee_per_gas = blob_base_fee_override
+            .or(get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?);
         let mut env = Self::setup_env_with_config(
             tx,
             tx_sender,
@@ -23578,9 +23605,9 @@ impl LEVM {
         if !validate {
             adjust_disabled_base_fee(&mut env);
         }
-        // With `validation: false` blob fees are zeroed unless the call prices
-        // them explicitly (mirrors `adjust_disabled_base_fee`'s blob branch).
-        if !validate && tx.max_fee_per_blob_gas().unwrap_or_default().is_zero() {
+        // With `validation: false` blob fees are zeroed only for an unpriced EIP-4844 tx,
+        // matching go-bsc (non-blob calls keep observing the block's real/overridden BLOBBASEFEE).
+        if !validate && tx.max_fee_per_blob_gas().is_some_and(|cap| cap.is_zero()) {
             env.base_blob_fee_per_gas = Some(U256::zero());
             env.block_excess_blob_gas = None;
         }

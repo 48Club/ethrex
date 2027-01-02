@@ -569,8 +569,9 @@ fn decode_wire_block_body(
     let (transactions, decoder) = decoder.decode_field("transactions")?;
     let (ommers, decoder) = decoder.decode_field("ommers")?;
     let (withdrawals, decoder) = decoder.decode_optional_field();
-    // BSC Cancun+ peers may append a trailing blob-sidecars list element after `withdrawals`.
-    let (raw_sidecar, decoder) = if withdrawals.is_some() && !decoder.is_done() {
+    // BSC Cancun+ peers may append a trailing blob-sidecars list element after `withdrawals`,
+    // and BAL-era go-bsc v1.6.2..v1.7.5 peers may include a 5th trailing field.
+    let (raw_sidecar, mut decoder) = if withdrawals.is_some() && !decoder.is_done() {
         let (sidecars, decoder) = decoder.get_encoded_item_ref()?;
         if sidecars.len() > MAX_RAW_SIDECARS_BYTES {
             return Err(RLPDecodeError::Custom(format!(
@@ -582,7 +583,11 @@ fn decode_wire_block_body(
     } else {
         (None, decoder)
     };
-    finish_exact(decoder)?;
+    while !decoder.is_done() {
+        let (_extra, next) = decoder.get_encoded_item_ref()?;
+        decoder = next;
+    }
+    let _ = decoder.finish_unchecked();
     Ok((
         BlockBody {
             transactions,
@@ -719,7 +724,9 @@ impl RLPxMessage for NewBlockMessage {
                     sidecars.len()
                 )));
             }
-            raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
+            if !(sidecars.len() == 1 && sidecars[0] == 0xc0) || raw_sidecars.is_none() {
+                raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
+            }
             decoder = next;
         }
         while !decoder.is_done() {

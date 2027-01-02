@@ -2186,12 +2186,19 @@ impl GeneralizedDatabase {
         parent_storage_meta_store: &mut Option<Weak<dyn Database>>,
         initial_accounts_state: &CacheDB,
         shared_base: &Option<Arc<CacheDB>>,
+        bad_shared_storage_cache: &Option<Arc<rustc_hash::FxHashMap<(Address, H256), U256>>>,
         #[cfg(feature = "rayon")] lazy_bal: &Option<LazyBalCursor>,
     ) -> Result<U256, InternalError> {
         if matches!(
             status,
             AccountStatus::Destroyed | AccountStatus::DestroyedModified
         ) {
+            if let Some(&val) = bad_shared_storage_cache
+                .as_ref()
+                .and_then(|cache| cache.get(&(address, key)))
+            {
+                return Ok(val);
+            }
             return Ok(U256::zero());
         }
 
@@ -2256,6 +2263,7 @@ impl GeneralizedDatabase {
         parent_storage_meta_store: &mut Option<Weak<dyn Database>>,
         initial_accounts_state: &CacheDB,
         shared_base: &Option<Arc<CacheDB>>,
+        bad_shared_storage_cache: &Option<Arc<rustc_hash::FxHashMap<(Address, H256), U256>>>,
         #[cfg(feature = "rayon")] lazy_bal: &Option<LazyBalCursor>,
         storage_map_pool: &mut StorageMapPool,
         tx_reads: &mut Option<TxReads>,
@@ -2271,6 +2279,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store,
             initial_accounts_state,
             shared_base,
+            bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             lazy_bal,
         )?;
@@ -2326,6 +2335,7 @@ impl GeneralizedDatabase {
             &mut self.parent_storage_meta_store,
             &self.initial_accounts_state,
             &self.shared_base,
+            &self.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &self.lazy_bal,
             &mut self.storage_map_pool,
@@ -2464,12 +2474,23 @@ impl GeneralizedDatabase {
             let storage_start = storage_slots.len();
 
             if was_destroyed {
-                for (key, new_value) in &new_state_account.storage {
-                    if *new_value != ZERO_U256 {
-                        if storage_slots.capacity() == 0 {
-                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                if self.bad_shared_storage_cache.is_some() {
+                    for (key, entry) in &new_state_account.storage.entries {
+                        if entry.is_dirty() && entry.current != ZERO_U256 {
+                            if storage_slots.capacity() == 0 {
+                                storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                            }
+                            storage_slots.push((*key, entry.current));
                         }
-                        storage_slots.push((*key, *new_value));
+                    }
+                } else {
+                    for (key, new_value) in &new_state_account.storage {
+                        if *new_value != ZERO_U256 {
+                            if storage_slots.capacity() == 0 {
+                                storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                            }
+                            storage_slots.push((*key, *new_value));
+                        }
                     }
                 }
             } else if !new_state_account.storage.dirty_slots.is_empty()
@@ -2640,27 +2661,43 @@ impl GeneralizedDatabase {
             let storage_start = storage_slots.len();
 
             if destroyed_this_batch || baseline_destroyed {
-                for (key, _) in new_state_account.storage.dirty_slots.drain(..) {
-                    if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
-                        entry.flags &= !SLOT_FLAG_DIRTY;
-                    }
-                }
-                for (key, new_value) in &new_state_account.storage {
-                    let old_value = if destroyed_this_batch {
-                        ZERO_U256
-                    } else {
-                        initial_state_account
-                            .storage
-                            .get(key)
-                            .copied()
-                            .unwrap_or(ZERO_U256)
-                    };
-
-                    if *new_value != old_value {
-                        if storage_slots.capacity() == 0 {
-                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                if self.bad_shared_storage_cache.is_some() && destroyed_this_batch {
+                    for (key, _) in new_state_account.storage.dirty_slots.drain(..) {
+                        if let Some(entry) = new_state_account.storage.entries.get_mut(&key)
+                            && entry.is_dirty()
+                        {
+                            entry.flags &= !SLOT_FLAG_DIRTY;
+                            if entry.current != ZERO_U256 {
+                                if storage_slots.capacity() == 0 {
+                                    storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                                }
+                                storage_slots.push((key, entry.current));
+                            }
                         }
-                        storage_slots.push((*key, *new_value));
+                    }
+                } else {
+                    for (key, _) in new_state_account.storage.dirty_slots.drain(..) {
+                        if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
+                            entry.flags &= !SLOT_FLAG_DIRTY;
+                        }
+                    }
+                    for (key, new_value) in &new_state_account.storage {
+                        let old_value = if destroyed_this_batch {
+                            ZERO_U256
+                        } else {
+                            initial_state_account
+                                .storage
+                                .get(key)
+                                .copied()
+                                .unwrap_or(ZERO_U256)
+                        };
+
+                        if *new_value != old_value {
+                            if storage_slots.capacity() == 0 {
+                                storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                            }
+                            storage_slots.push((*key, *new_value));
+                        }
                     }
                 }
             } else if !new_state_account.storage.dirty_slots.is_empty() {
@@ -4081,6 +4118,7 @@ mod tx_reads_tests {
             &mut db.parent_storage_meta_store,
             &db.initial_accounts_state,
             &db.shared_base,
+            &db.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &db.lazy_bal,
         )
@@ -4146,6 +4184,7 @@ mod tx_reads_tests {
             &mut db.parent_storage_meta_store,
             &db.initial_accounts_state,
             &db.shared_base,
+            &db.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &db.lazy_bal,
         )
@@ -4163,6 +4202,7 @@ mod tx_reads_tests {
             &mut db.parent_storage_meta_store,
             &db.initial_accounts_state,
             &db.shared_base,
+            &db.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &db.lazy_bal,
         )
@@ -4180,6 +4220,7 @@ mod tx_reads_tests {
             &mut db.parent_storage_meta_store,
             &db.initial_accounts_state,
             &db.shared_base,
+            &db.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &db.lazy_bal,
         )
@@ -4197,10 +4238,32 @@ mod tx_reads_tests {
             &mut db.parent_storage_meta_store,
             &db.initial_accounts_state,
             &db.shared_base,
+            &db.bad_shared_storage_cache,
             #[cfg(feature = "rayon")]
             &db.lazy_bal,
         )
         .unwrap();
         assert_eq!(v4, U256::zero());
+
+        // 5. With bad_shared_storage_cache set, DestroyedModified returns cached leaked value.
+        let mut leaked = rustc_hash::FxHashMap::default();
+        leaked.insert((addr, slot_seeded), U256::from(444));
+        db.bad_shared_storage_cache = Some(Arc::new(leaked));
+        let v5 = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::DestroyedModified,
+            addr,
+            slot_seeded,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            &db.bad_shared_storage_cache,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(v5, U256::from(444));
     }
 }

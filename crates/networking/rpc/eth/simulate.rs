@@ -569,9 +569,11 @@ fn block_state_calls_to_specs(
             return Err(simulation_error_to_rpc(SimulationError::TooManyBlocks));
         }
         for _ in (prev_number + 1)..number {
-            prev_timestamp = prev_timestamp
-                .checked_add(12)
-                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?;
+            prev_timestamp = prev_timestamp.checked_add(12).ok_or_else(|| {
+                simulation_error_to_rpc(SimulationError::InvalidBlockTimestamp(
+                    "block timestamp overflow".to_string(),
+                ))
+            })?;
         }
         let time_override = entry
             .block_overrides
@@ -589,9 +591,11 @@ fn block_state_calls_to_specs(
                 }
                 time
             }
-            None => prev_timestamp
-                .checked_add(12)
-                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?,
+            None => prev_timestamp.checked_add(12).ok_or_else(|| {
+                simulation_error_to_rpc(SimulationError::InvalidBlockTimestamp(
+                    "block timestamp overflow".to_string(),
+                ))
+            })?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -634,7 +638,6 @@ fn block_state_call_to_spec(
                 .to_string(),
         ));
     }
-    let excess_blob_gas = block_overrides.resolved_excess_blob_gas(chain_config, timestamp);
     let fork = chain_config.fork(timestamp);
     let defer_custom_precompile_check = chain_extension.is_some();
     let state_overrides = entry
@@ -659,7 +662,8 @@ fn block_state_call_to_spec(
             coinbase: block_overrides.coinbase,
             prev_randao: block_overrides.random,
             base_fee_per_gas: block_overrides.base_fee_per_gas,
-            excess_blob_gas,
+            excess_blob_gas: None,
+            blob_base_fee: block_overrides.blob_base_fee_per_gas,
             difficulty: block_overrides.difficulty,
             withdrawals: block_overrides.withdrawals.unwrap_or_default(),
             beacon_root: block_overrides.beacon_root,
@@ -1530,7 +1534,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(error_code(err), -32602);
+        assert_eq!(error_code(err), -38021);
 
         // Gap-block overflow: block 1 sets time = u64::MAX - 5, block 2 jumps to number 4.
         let req = parse(vec![json!({
@@ -1548,7 +1552,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(error_code(err), -32602);
+        assert_eq!(error_code(err), -38021);
     }
 }
 
@@ -2026,7 +2030,7 @@ mod integration_tests {
         }, "latest"]))
         .await
         .unwrap_err();
-        assert_eq!(error_code(err), -38021);
+        assert_eq!(error_code(err), -32602);
     }
 
     /// Like geth, a call without `validation` may spend its whole gas limit on execution

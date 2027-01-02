@@ -47,6 +47,9 @@ pub struct SimTxConfig {
     pub validate: bool,
     /// `traceTransfers` payload flag: emit informational ETH-transfer logs.
     pub trace_transfers: bool,
+    /// Optional per-block `blobBaseFee` override applied directly to `env.base_blob_fee_per_gas`
+    /// without mutating `header.excess_blob_gas` or the simulated block hash.
+    pub blob_base_fee_override: Option<U256>,
 }
 
 /// What a simulation does with the EIP-8037 cap on execution gas (Amsterdam+).
@@ -364,7 +367,7 @@ impl Evm {
         config: &SimTxConfig,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ExecutionReport, SimulationTxError> {
-        let execution_report = LEVM::execute_tx_for_simulation_with_cancel(
+        let execution_report = LEVM::execute_tx_for_simulation_with_blob_fee_override(
             tx,
             sender,
             block_header,
@@ -373,6 +376,7 @@ impl Evm {
             self.crypto.as_ref(),
             config.validate,
             config.trace_transfers,
+            config.blob_base_fee_override,
             cancel_check,
         )?;
 
