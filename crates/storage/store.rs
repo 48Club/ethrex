@@ -9450,6 +9450,16 @@ impl Store {
         )
     }
 
+    pub fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        self.backend.slot_hashes()
+    }
+
+    #[inline]
+    pub(crate) fn hash_storage_slot(&self, key: &H256) -> [u8; 32] {
+        self.slot_hashes()
+            .map_or_else(|| hash_key_fixed(key), |table| table.digest(key))
+    }
+
     /// Returns `true` iff the underlying storage backend runs Format v2 Unified Inline-Merkle.
     #[inline]
     pub fn is_inline_merkle_v2(&self) -> bool {
@@ -14098,7 +14108,7 @@ impl Store {
             }
             let view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
             let hashed_address = hash_address_fixed(&address);
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.hash_storage_slot(&storage_key);
             return view
                 .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
                 .transpose()
@@ -14169,7 +14179,7 @@ impl Store {
             storage_last_written,
         )?;
 
-        let hashed_key = hash_key_fixed(&storage_key);
+        let hashed_key = self.hash_storage_slot(&storage_key);
         storage_trie
             .get(&hashed_key)?
             .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
@@ -14198,7 +14208,7 @@ impl Store {
         // read against a newer disk state.
         let ctx = self.open_trie_read_context(state_root)?;
         if ctx.storage_flat_trusted && !ctx.cache.overlay_serves(state_root) {
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.hash_storage_slot(&storage_key);
             let mut key = [0u8; 131];
             for (i, &b) in account_hash.as_bytes().iter().enumerate() {
                 key[i * 2] = b >> 4;
@@ -14263,7 +14273,7 @@ impl Store {
             ctx.cache,
             Vec::new(),
         )?;
-        let hashed_key = hash_key_fixed(&storage_key);
+        let hashed_key = self.hash_storage_slot(&storage_key);
         storage_trie
             .get(&hashed_key)?
             .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
@@ -19029,7 +19039,7 @@ impl Store {
                 return Ok(None);
             }
             let hashed_address = hash_address_fixed(&address);
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.hash_storage_slot(&storage_key);
             let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                 .then(std::time::Instant::now);
             // A view without typed storage reads falls through to the generic read below.
@@ -24785,7 +24795,7 @@ impl StateView {
             && pinned.storage_flat_trusted
             && !pinned.pinned_root.overlay_serves()
         {
-            let hashed_key = hash_key_fixed(&storage_key);
+            let hashed_key = self.store.hash_storage_slot(&storage_key);
             if self.store.is_inline_merkle_v2() {
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);

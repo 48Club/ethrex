@@ -5,7 +5,18 @@ use crate::{
     utils::{RpcErr, RpcRequest},
 };
 
-pub fn version(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+fn expect_no_params(req: &RpcRequest) -> Result<(), RpcErr> {
+    let params = req.params.as_deref().unwrap_or_default();
+    if !params.is_empty() {
+        return Err(RpcErr::InvalidParams(format!(
+            "too many arguments, want at most 0"
+        )));
+    }
+    Ok(())
+}
+
+pub fn version(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+    expect_no_params(req)?;
     let chain_spec = context.storage.get_chain_config();
 
     let value = serde_json::to_value(format!("{}", chain_spec.chain_id))
@@ -13,13 +24,15 @@ pub fn version(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcEr
     Ok(value)
 }
 
-pub fn listening(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+pub fn listening(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+    expect_no_params(req)?;
     Ok(json!(context.peer_handler.is_some()))
 }
 
-pub async fn peer_count(_req: &RpcRequest, mut context: RpcApiContext) -> Result<Value, RpcErr> {
+pub async fn peer_count(req: &RpcRequest, mut context: RpcApiContext) -> Result<Value, RpcErr> {
+    expect_no_params(req)?;
     let Some(peer_handler) = &mut context.peer_handler else {
-        return Err(RpcErr::Internal("Peer handler not initialized".to_string()));
+        return Ok(json!("0x0"));
     };
     let total_peers = peer_handler
         .count_total_peers()

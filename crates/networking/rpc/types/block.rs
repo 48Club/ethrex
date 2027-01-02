@@ -183,7 +183,7 @@ impl RpcBlock {
         let size = block.length();
         let Block { header, body } = block;
         let body_wrapper = if full_transactions {
-            BlockBodyWrapper::Full(FullBlockBody::from_body(body, header.number, hash)?)
+            BlockBodyWrapper::Full(FullBlockBody::from_body_with_header(body, &header, hash)?)
         } else {
             BlockBodyWrapper::OnlyHashes(OnlyHashesBlockBody {
                 transactions: body
@@ -221,7 +221,8 @@ impl RpcBlock {
         let uncles: Vec<H256> = body.ommers.iter().map(|ommer| ommer.hash()).collect();
         let withdrawals = body.withdrawals.unwrap_or_default();
         let transactions = map_in_order(body.transactions, |index, tx| {
-            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?;
+            let tx = RpcTransaction::build(tx, Some(number), Some(hash), Some(index))?
+                .with_mined_block_meta(header.timestamp, header.base_fee_per_gas);
             serde_json::value::to_raw_value(&tx)
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         })?;
@@ -243,6 +244,26 @@ impl RpcBlock {
 }
 
 impl FullBlockBody {
+    pub fn from_body_with_header(
+        body: BlockBody,
+        header: &BlockHeader,
+        block_hash: BlockHash,
+    ) -> Result<FullBlockBody, RpcErr> {
+        let uncles = body.ommers.iter().map(|ommer| ommer.hash()).collect();
+        let mut transactions = Vec::with_capacity(body.transactions.len());
+        for (index, tx) in body.transactions.into_iter().enumerate() {
+            transactions.push(
+                RpcTransaction::build(tx, Some(header.number), Some(block_hash), Some(index))?
+                    .with_mined_block_meta(header.timestamp, header.base_fee_per_gas),
+            );
+        }
+        Ok(FullBlockBody {
+            transactions,
+            uncles,
+            withdrawals: body.withdrawals.unwrap_or_default(),
+        })
+    }
+
     pub fn from_body(
         body: BlockBody,
         block_number: BlockNumber,

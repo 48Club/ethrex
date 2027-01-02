@@ -3949,14 +3949,16 @@ struct V2Wave1BridgeEarly {
 
 #[cfg(feature = "rayon")]
 struct V2Wave1PrefetchBridge {
+    slot_hashes: Option<Arc<ethrex_storage::slot_hashes::SlotHashes>>,
     fast_handle: std::sync::OnceLock<Arc<dyn ethrex_storage::api::InlineMerkleV2PrefetchHandle>>,
     early: std::sync::Mutex<V2Wave1BridgeEarly>,
 }
 
 #[cfg(feature = "rayon")]
 impl V2Wave1PrefetchBridge {
-    fn new() -> Self {
+    fn new(store: &Store) -> Self {
         Self {
+            slot_hashes: store.slot_hashes().cloned(),
             fast_handle: std::sync::OnceLock::new(),
             early: std::sync::Mutex::new(V2Wave1BridgeEarly::default()),
         }
@@ -4146,7 +4148,12 @@ impl V2Wave1PrefetchSink {
                     h
                 }
             };
-            hashed_slots.push((acct_hash, keccak(slot).0));
+            let slot_hash = self
+                .bridge
+                .slot_hashes
+                .as_ref()
+                .map_or_else(|| keccak(slot).0, |table| table.digest(&slot));
+            hashed_slots.push((acct_hash, slot_hash));
         }
         if self.is_stopped() {
             return;
@@ -4412,6 +4419,13 @@ pub trait ChainExtension: std::fmt::Debug + Send + Sync {
     /// Configure an [`Evm`] instance created by [`Blockchain::new_evm`] (used by RPC simulations,
     /// `eth_call`, `eth_estimateGas`, and traces).
     fn configure_evm(&self, _evm: &mut Evm, _store: &Store) {}
+
+    /// Configure an [`Evm`] instance for a specific target block header (used by header-aware
+    /// RPC simulations so chain-specific precompiles, `PREVRANDAO`, and blob base fees match
+    /// the target header rather than only the chain head).
+    fn configure_evm_for_header(&self, evm: &mut Evm, store: &Store, _header: &BlockHeader) {
+        self.configure_evm(evm, store);
+    }
 }
 
 /// Configuration options for the blockchain.
@@ -6091,7 +6105,7 @@ impl Blockchain {
                 && !collect_witness
                 && !merkleizes_synthesized_updates
                 && self.options.chain_extension.is_none())
-                .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
+                .then(|| Arc::new(V2Wave1PrefetchBridge::new(&self.storage)));
             // The warmer reads the shared cache directly, beneath any witness log.
             #[cfg(feature = "rayon")]
             let mut warm_handle = self
@@ -12957,6 +12971,20 @@ impl Blockchain {
         Ok(evm)
     }
 
+    /// Creates an [`Evm`] configured for a specific target `header` (delegating to
+    /// [`ChainExtension::configure_evm_for_header`]).
+    pub fn new_evm_for_header<D: VmDatabase + 'static>(
+        &self,
+        vm_db: D,
+        header: &BlockHeader,
+    ) -> Result<Evm, EvmError> {
+        let mut evm = new_evm(&self.options.r#type, vm_db)?;
+        if let Some(ext) = &self.options.chain_extension {
+            ext.configure_evm_for_header(&mut evm, &self.storage, header);
+        }
+        Ok(evm)
+    }
+
     /// `fee_config` is the one an L2 block was produced with, if it isn't this node's current one.
     fn new_evm_pooled<D: VmDatabase + 'static>(
         &self,
@@ -13005,6 +13033,23 @@ impl Blockchain {
     ) -> Result<Evm, EvmError> {
         let moves = precompile_moves(&overrides);
         let mut evm = self.new_evm(OverlaidVmDatabase::new(inner, overrides, base_block_number))?;
+        evm.set_precompile_moves(moves);
+        Ok(evm)
+    }
+
+    /// [`Blockchain::new_overlaid_evm`] configured for a specific target `header`.
+    pub fn new_overlaid_evm_for_header<D: VmDatabase + Clone + 'static>(
+        &self,
+        inner: D,
+        overrides: Arc<BTreeMap<Address, StateOverride>>,
+        base_block_number: BlockNumber,
+        header: &BlockHeader,
+    ) -> Result<Evm, EvmError> {
+        let moves = precompile_moves(&overrides);
+        let mut evm = self.new_evm_for_header(
+            OverlaidVmDatabase::new(inner, overrides, base_block_number),
+            header,
+        )?;
         evm.set_precompile_moves(moves);
         Ok(evm)
     }

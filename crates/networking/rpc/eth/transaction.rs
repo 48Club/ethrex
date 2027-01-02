@@ -204,7 +204,8 @@ impl CallRequest {
         let storage = context.storage.clone();
         let blockchain = Arc::clone(&context.blockchain);
         let rpc_gas_cap = context.rpc_gas_cap;
-        crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        let rpc_evm_timeout = context.rpc_evm_timeout;
+        let run = move |cancel: Option<Arc<std::sync::atomic::AtomicBool>>| {
             let env_header = effective_header.as_ref().unwrap_or(&header);
             let state_overrides = convert_state_overrides(
                 state_overrides_req,
@@ -222,7 +223,7 @@ impl CallRequest {
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
             // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
             let result = if let Some(db) = witness_db {
-                simulate_tx_with_db(
+                simulate_tx_with_db_and_cancel(
                     &transaction,
                     &header,
                     effective_header.as_ref(),
@@ -230,21 +231,24 @@ impl CallRequest {
                     &blockchain,
                     state_overrides.as_ref(),
                     ExecutionGasCap::Lifted,
+                    cancel,
                 )?
             } else {
-                simulate_tx_with_overrides(
+                let inner = StoreVmDatabase::new_with_state_view_ref(storage, &header)?;
+                simulate_tx_with_db_and_cancel(
                     &transaction,
                     &header,
                     effective_header.as_ref(),
-                    storage,
-                    blockchain,
+                    inner,
+                    &blockchain,
                     state_overrides.as_ref(),
                     ExecutionGasCap::Lifted,
+                    cancel,
                 )?
             };
             Ok(result.output())
-        })
-        .await
+        };
+        run_rpc_evm_with_timeout(permit, rpc_evm_timeout, run).await
     }
 
     pub(crate) async fn call_owned(
@@ -348,12 +352,20 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
         else {
             return Ok(None);
         };
-        let tx = RpcTransaction::build(
+        let header = context
+            .storage
+            .get_block_header_by_hash(block_hash)
+            .ok()
+            .flatten();
+        let mut tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(block_hash),
             Some(self.transaction_index),
         )?;
+        if let Some(hdr) = header {
+            tx = tx.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
+        }
         Ok(Some(tx))
     }
 }
@@ -415,8 +427,12 @@ async fn serialized_transaction(
         else {
             return Ok(None);
         };
-        let transaction =
+        let mut transaction =
             RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
+        let hdr = storage
+            .get_block_header_by_hash(block_hash)?
+            .ok_or_else(|| RpcErr::Internal(format!("no header of block {block_hash:#x}")))?;
+        transaction = transaction.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -428,35 +444,40 @@ async fn serialized_transaction(
     Ok(json)
 }
 
-/// The transaction at `index` of canonical block `number`, with the block's hash, decoding
-/// only that transaction of the body; `None` when there is no such block or transaction.
+/// The transaction at `index` of block `hash`, whose number is `number`, canonical or not,
+/// decoding only that transaction of the body; `None` past its last transaction. Every read is
+/// by the hash, so a reorg meanwhile cannot make it another block's.
 ///
-/// A miss is read again through [`block::get_block_body`], whose whole body tells a
-/// missing body from an index past its last transaction: a body missing below the earliest
-/// block with history is pruned history, as the by-index getters always reported it.
+/// A body missing below the earliest block with history is pruned history. Backfill may have
+/// stored it and lowered that block since the first read, so it is looked for again.
+async fn transaction_of_block(
+    storage: &Store,
+    number: BlockNumber,
+    hash: BlockHash,
+    index: usize,
+) -> Result<Option<Transaction>, RpcErr> {
+    let found = match storage.get_block_transactions_at(hash, vec![index]).await? {
+        Some(found) => Some(found),
+        None => {
+            block::ensure_history_retained(storage, number).await?;
+            storage.get_block_transactions_at(hash, vec![index]).await?
+        }
+    };
+    Ok(found.and_then(|(_, transactions)| transactions.into_iter().next().flatten()))
+}
+
+/// The transaction at `index` of canonical block `number`, with the block's hash; `None` when
+/// there is no such block or transaction. See [`transaction_of_block`].
 async fn canonical_transaction_at(
     storage: &Store,
     number: BlockNumber,
     index: usize,
 ) -> Result<Option<(BlockHash, Transaction)>, RpcErr> {
-    if let Some(block_hash) = storage.get_canonical_block_hash_sync(number)?
-        && let Some(transaction) = storage
-            .get_transaction_by_location(block_hash, index as u64)
-            .await?
-    {
-        return Ok(Some((block_hash, transaction)));
-    }
-    let Some(body) = block::get_block_body(storage, number).await? else {
+    let Some(hash) = block::canonical_hash_at(storage, Some(number)).await? else {
         return Ok(None);
     };
-    let Some(header) = storage.get_block_header(number)? else {
-        return Ok(None);
-    };
-    Ok(body
-        .transactions
-        .into_iter()
-        .nth(index)
-        .map(|transaction| (header.hash(), transaction)))
+    let transaction = transaction_of_block(storage, number, hash, index).await?;
+    Ok(transaction.map(|transaction| (hash, transaction)))
 }
 
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
@@ -500,29 +521,30 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             Some(number) => number,
             _ => return Ok(None),
         };
-        // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
+        let storage = &context.storage;
+        let Some(tx) =
+            transaction_of_block(storage, block_number, self.block, self.transaction_index).await?
         else {
             return Ok(None);
         };
-        let tx = RpcTransaction::build(
+        let mut tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(self.block),
             Some(self.transaction_index),
         )?;
+        let hdr = storage
+            .get_block_header_by_hash(self.block)?
+            .ok_or_else(|| RpcErr::Internal(format!("no header of block {:#x}", self.block)))?;
+        tx = tx.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
         Ok(Some(tx))
     }
 }
 
 impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
-    /// height names the block `handle_typed` reads the transaction from, and its result is
-    /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// height has its result kept by that hash and the index; any other hash, or a
+    /// transaction not found that way, is answered as `handle_typed` answers it, never kept.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -602,12 +624,16 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
-            RpcTransaction::build(
+            let mut rpc_tx = RpcTransaction::build(
                 tx,
                 Some(block_number),
                 Some(block_hash),
                 Some(index as usize),
-            )?
+            )?;
+            if let Ok(Some(hdr)) = storage.get_block_header_by_hash(block_hash) {
+                rpc_tx = rpc_tx.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
+            }
+            rpc_tx
         } else {
             let Some(tx) = context
                 .blockchain
@@ -854,9 +880,10 @@ impl TypedRpcHandler for CreateAccessListRequest {
         let state_overrides_req = self.state_overrides.clone();
         let mut transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
+        let rpc_evm_timeout = context.rpc_evm_timeout;
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        run_rpc_evm_with_timeout(permit, rpc_evm_timeout, move |cancel| {
             let state_overrides =
                 convert_state_overrides(state_overrides_req, &blockchain, &chain_config, &header)?;
             // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
@@ -873,11 +900,18 @@ impl TypedRpcHandler for CreateAccessListRequest {
             let inner = StoreVmDatabase::new_with_state_view(storage, header.clone())?;
             let (gas_used, access_list, error) = match state_overrides {
                 Some(overrides) => {
-                    let mut vm = blockchain.new_overlaid_evm(inner, overrides, header.number)?;
+                    let mut vm = blockchain.new_overlaid_evm_for_header(
+                        inner,
+                        overrides,
+                        header.number,
+                        &header,
+                    )?;
+                    vm.db.cancel_flag = cancel;
                     vm.create_access_list(&transaction, &header)?
                 }
                 _ => {
-                    let mut vm = blockchain.new_evm(inner)?;
+                    let mut vm = blockchain.new_evm_for_header(inner, &header)?;
+                    vm.db.cancel_flag = cancel;
                     vm.create_access_list(&transaction, &header)?
                 }
             };
@@ -1075,9 +1109,10 @@ impl TypedRpcHandler for EstimateGasRequest {
         let state_overrides_req = self.state_overrides.clone();
         let transaction = self.transaction.clone();
         let rpc_gas_cap = context.rpc_gas_cap;
+        let rpc_evm_timeout = context.rpc_evm_timeout;
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
-        let gas = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        let gas = run_rpc_evm_with_timeout(permit, rpc_evm_timeout, move |cancel| {
             // Converted once and reused: the balance cap reads it, and the search runs the
             // simulation up to ~64 times while `into_overrides` hashes every override code
             // blob. Follows the effective header, which it is validated against.
@@ -1095,6 +1130,7 @@ impl TypedRpcHandler for EstimateGasRequest {
                 has_overrides,
                 chain_config,
                 rpc_gas_cap,
+                cancel,
             };
             estimate.run(storage, &blockchain)
         })
@@ -1114,6 +1150,7 @@ struct GasEstimate {
     has_overrides: bool,
     chain_config: ChainConfig,
     rpc_gas_cap: u64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl GasEstimate {
@@ -1127,10 +1164,11 @@ impl GasEstimate {
             has_overrides,
             chain_config,
             rpc_gas_cap,
+            cancel,
         } = self;
         let db = StoreVmDatabase::new_with_state_view(storage, block_header.clone())?;
         let simulate = |transaction: &GenericTransaction| {
-            simulate_tx_with_db(
+            simulate_tx_with_db_and_cancel(
                 transaction,
                 &block_header,
                 effective_header.as_ref(),
@@ -1138,6 +1176,7 @@ impl GasEstimate {
                 blockchain,
                 state_overrides.as_ref(),
                 ExecutionGasCap::Enforced,
+                cancel.clone(),
             )
         };
         // The header the transaction executes against: the synthetic one when a Block
@@ -1389,6 +1428,7 @@ pub(crate) fn simulation_gas_limit(
 /// `execution_gas_cap` says whether the EIP-8037 execution cap applies after Amsterdam:
 /// `eth_call` lifts it, `eth_estimateGas` keeps it so the estimate holds for a real
 /// transaction. The caller has already bounded `transaction.gas` by the RPC gas cap.
+#[cfg(test)]
 pub(crate) fn simulate_tx_with_overrides(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
@@ -1413,6 +1453,40 @@ pub(crate) fn simulate_tx_with_overrides(
     )
 }
 
+async fn run_rpc_evm_with_timeout<F, T>(
+    permit: crate::eth::RpcEvmPermit,
+    timeout: std::time::Duration,
+    f: F,
+) -> Result<T, RpcErr>
+where
+    F: FnOnce(Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<T, RpcErr> + Send + 'static,
+    T: Send + 'static,
+{
+    if timeout.is_zero() {
+        return crate::eth::spawn_rpc_evm_blocking(permit, move || f(None)).await;
+    }
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = crate::eth::CancelOnDrop(Arc::clone(&cancelled));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let fut = async move {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(Some(worker_cancelled))
+        })
+        .await
+        .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            Err(RpcErr::ServerError(format!(
+                "execution aborted (timeout = {timeout:?})"
+            )))
+        }
+    }
+}
+
 /// [`simulate_tx_with_overrides`] over `inner`, a database of `real_header`'s state the
 /// caller already holds, so repeated simulations against one block share its reads.
 pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
@@ -1424,19 +1498,44 @@ pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,
 ) -> Result<ExecutionResult, RpcErr> {
+    simulate_tx_with_db_and_cancel(
+        transaction,
+        real_header,
+        effective_header,
+        inner,
+        blockchain,
+        state_overrides,
+        execution_gas_cap,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_tx_with_db_and_cancel<DB: ethrex_vm::VmDatabase + Clone + 'static>(
+    transaction: &GenericTransaction,
+    real_header: &BlockHeader,
+    effective_header: Option<&BlockHeader>,
+    inner: DB,
+    blockchain: &Blockchain,
+    state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
+    execution_gas_cap: ExecutionGasCap,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<ExecutionResult, RpcErr> {
     let env_header = effective_header.unwrap_or(real_header);
-    // The overlay is built for *either* override set, not just the state one. Its
-    // `BLOCKHASH` clamp — zero from the base block's own number upwards — is a property of
-    // running against a synthetic block, which a Block Override Set creates on its own;
-    // keying it on the state overrides made the same request error or return zero
-    // depending on whether an unrelated state override happened to be present.
     let state_overrides = state_overrides.filter(|o| !o.is_empty());
     let raw_result = if state_overrides.is_some() || effective_header.is_some() {
         let overrides = state_overrides.cloned().unwrap_or_default();
-        let mut vm = blockchain.new_overlaid_evm(inner, overrides, real_header.number)?;
+        let mut vm = blockchain.new_overlaid_evm_for_header(
+            inner,
+            overrides,
+            real_header.number,
+            env_header,
+        )?;
+        vm.db.cancel_flag = cancel_flag;
         vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
     } else {
-        let mut vm = blockchain.new_evm(inner)?;
+        let mut vm = blockchain.new_evm_for_header(inner, env_header)?;
+        vm.db.cancel_flag = cancel_flag;
         vm.simulate_tx_from_generic(transaction, env_header, execution_gas_cap)?
     };
 
@@ -1471,10 +1570,43 @@ impl RpcHandler for SendRawTransactionRequest {
     }
 }
 
+/// Validates a raw transaction submitted over JSON-RPC against go-bsc's
+/// `--rpc.allow-unprotected-txs` and `--rpc.txfeecap` policies.
+pub(crate) fn validate_rpc_tx_submission(
+    tx: &ethrex_common::types::Transaction,
+    fee_cap_ether: f64,
+    allow_unprotected_txs: bool,
+) -> Result<(), RpcErr> {
+    if !allow_unprotected_txs && tx.chain_id().is_none() {
+        return Err(RpcErr::ServerError(
+            "only replay-protected (EIP-155) transactions allowed over RPC".to_string(),
+        ));
+    }
+    if fee_cap_ether > 0.0 && fee_cap_ether.is_finite() {
+        // go-bsc: feeCap = big.NewFloat(cap * 1e18) -> wei
+        let fee_cap_wei = ethrex_common::U256::from((fee_cap_ether * 1e18) as u128);
+        let gas_price = ethrex_common::U256::from(tx.max_fee_per_gas().unwrap_or(tx.gas_price()));
+        let fee = ethrex_common::U256::from(tx.gas_limit()).saturating_mul(gas_price);
+        if fee > fee_cap_wei {
+            let fee_ether = fee.as_u128() as f64 / 1e18;
+            return Err(RpcErr::ServerError(format!(
+                "tx fee ({fee_ether:.2} ether) exceeds the configured cap ({fee_cap_ether:.2} ether)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl TypedRpcHandler for SendRawTransactionRequest {
     type Output = String;
 
     async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
+        let tx = self.to_transaction();
+        validate_rpc_tx_submission(
+            &tx,
+            context.rpc_tx_fee_cap,
+            context.rpc_allow_unprotected_txs,
+        )?;
         // RPC submissions go through the *local* entry points so the
         // BlockchainOptions::private_mempool flag controls whether the tx is
         // propagated to peers. P2P-received txs continue to use the
@@ -1488,10 +1620,7 @@ impl TypedRpcHandler for SendRawTransactionRequest {
                 )
                 .await
         } else {
-            context
-                .blockchain
-                .add_local_transaction_to_pool(self.to_transaction())
-                .await
+            context.blockchain.add_local_transaction_to_pool(tx).await
         }?;
         Ok(format!("{hash:#x}"))
     }
@@ -2234,5 +2363,140 @@ mod simulation_gas_cap_tests {
             result.get("error").is_some(),
             "the capped run must revert: {result}"
         );
+    }
+}
+
+#[cfg(test)]
+mod non_canonical_block_tx_tests {
+    use crate::response::RpcOutput;
+    use crate::rpc::{dispatch_public_request, map_http_requests};
+    use crate::test_utils::{
+        TestContext, context_without_p2p, legacy_tx_for_test, setup_store, test_header,
+    };
+    use crate::utils::{RpcErr, RpcRequest};
+    use ethrex_common::types::{Block, BlockBody, BlockHeader};
+    use ethrex_crypto::NativeCrypto;
+    use serde_json::{Value, json};
+
+    fn block(number: u64, timestamp: u64) -> Block {
+        let header = BlockHeader {
+            timestamp,
+            ..test_header(number)
+        };
+        let transactions = [timestamp, timestamp + 1].map(legacy_tx_for_test);
+        Block::new(
+            header,
+            BlockBody {
+                transactions: transactions.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    async fn ask(context: &TestContext, method: &str, params: Value) -> Value {
+        let request: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+        .unwrap();
+        let typed = map_http_requests(&request, (*context).clone())
+            .await
+            .unwrap();
+        let raw = dispatch_public_request(&request, context).await.unwrap();
+        let raw: Value = match raw {
+            RpcOutput::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            RpcOutput::Value(value) => value,
+        };
+        assert_eq!(raw, typed, "{method} {params}");
+        typed
+    }
+
+    /// `eth_getTransactionByBlockHashAndIndex` on a non-canonical sibling block MUST return
+    /// that sibling block's own transaction, `blockHash`, `blockTimestamp`, and `gasPrice`.
+    #[tokio::test]
+    async fn non_canonical_sibling_returns_own_tx_and_metadata() {
+        let store = setup_store().await;
+        let canonical = block(1, 1000);
+        let sibling = block(1, 1500);
+        store.add_block(canonical.clone()).await.unwrap();
+        store.add_block(sibling.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, canonical.hash(), None, None)
+            .await
+            .unwrap();
+        let context = context_without_p2p(store);
+
+        for (blk, canonical_flag) in [(&canonical, true), (&sibling, false)] {
+            let hash = json!(blk.hash());
+            let expected = &blk.body.transactions[1];
+            let tx = ask(
+                &context,
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([hash, "0x1"]),
+            )
+            .await;
+            assert_eq!(tx["hash"], json!(expected.hash(&NativeCrypto)));
+            assert_eq!(tx["blockHash"], hash);
+            assert_eq!(tx["blockTimestamp"], json!(format!("{:#x}", blk.header.timestamp)));
+            assert_eq!(tx["gasPrice"], json!(format!("{:#x}", expected.gas_price())));
+            if canonical_flag {
+                let by_num = ask(
+                    &context,
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    json!(["0x1", "0x1"]),
+                )
+                .await;
+                assert_eq!(by_num, tx);
+            }
+            let none = ask(
+                &context,
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([hash, "0x2"]),
+            )
+            .await;
+            assert_eq!(none, Value::Null);
+        }
+    }
+
+    /// Pruned blocks (canonical or non-canonical sibling) below `earliest_block_number`
+    /// MUST return `PrunedHistoryUnavailable`.
+    #[tokio::test]
+    async fn pruned_blocks_return_pruned_history_unavailable() {
+        let store = setup_store().await;
+        let (pruned, sibling, second) = (block(1, 1000), block(1, 1500), block(2, 2000));
+        store
+            .add_block_headers(vec![pruned.header.clone(), sibling.header.clone()])
+            .await
+            .unwrap();
+        store.add_block(second.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, pruned.hash())], 2, second.hash(), None, None)
+            .await
+            .unwrap();
+        store.update_earliest_block_number(2).await.unwrap();
+        let context = context_without_p2p(store);
+        for (method, params) in [
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([pruned.hash(), "0x0"]),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([sibling.hash(), "0x0"]),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x1", "0x0"]),
+            ),
+        ] {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let answer = dispatch_public_request(&request, &context).await;
+            assert!(
+                matches!(answer, Err(RpcErr::PrunedHistoryUnavailable(_))),
+                "{method} {params}: {answer:?}"
+            );
+        }
     }
 }

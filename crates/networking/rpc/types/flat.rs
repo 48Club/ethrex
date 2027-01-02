@@ -284,3 +284,191 @@ impl<M: SerializeMap> SerializeMap for FlatFields<'_, M> {
         Ok(())
     }
 }
+
+/// Like [`FlatFields`], but overrides the `"gasPrice"` entry when `gas_price_override` is `Some`
+/// so mined dynamic-fee transactions report effective gas price matching `go-bsc`.
+pub(crate) struct FlatTxFields<'a, M> {
+    pub(crate) map: &'a mut M,
+    pub(crate) gas_price_override: Option<ethrex_common::U256>,
+}
+
+impl<'a, M: SerializeMap> Serializer for FlatTxFields<'a, M> {
+    type Ok = ();
+    type Error = M::Error;
+    type SerializeSeq = Impossible<(), M::Error>;
+    type SerializeTuple = Impossible<(), M::Error>;
+    type SerializeTupleStruct = Impossible<(), M::Error>;
+    type SerializeTupleVariant = Impossible<(), M::Error>;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Impossible<(), M::Error>;
+
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        Ok(self)
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Ok(self)
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(not_flattened("a bool"))
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(not_flattened("an integer"))
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(not_flattened("a float"))
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(not_flattened("a float"))
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(not_flattened("a char"))
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(not_flattened("a string"))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(not_flattened("bytes"))
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Err(not_flattened("an option"))
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Self::Error> {
+        Err(not_flattened("an option"))
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(not_flattened("a unit"))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(not_flattened("a unit struct"))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(not_flattened("a sequence"))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(not_flattened("a tuple"))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(not_flattened("a tuple struct"))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(not_flattened("an enum variant"))
+    }
+}
+
+impl<M: SerializeMap> SerializeStruct for FlatTxFields<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if key == "gasPrice"
+            && let Some(eff) = self.gas_price_override
+        {
+            return self.map.serialize_entry(key, &format!("{eff:#x}"));
+        }
+        self.map.serialize_entry(key, value)
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for FlatTxFields<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        self.map.serialize_key(key)
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
+        self.map.serialize_value(value)
+    }
+
+    fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(
+        &mut self,
+        key: &K,
+        value: &V,
+    ) -> Result<(), Self::Error> {
+        self.map.serialize_entry(key, value)
+    }
+
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}

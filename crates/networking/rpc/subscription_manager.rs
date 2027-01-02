@@ -153,8 +153,20 @@ pub struct SubscriptionManager {
     log_subscribers: HashMap<String, (Sender<String>, Arc<AtomicBool>)>,
     /// Subscriptions that each have a task of their own, with the token that stops it.
     task_subscribers: HashMap<String, (Sender<String>, CancellationToken)>,
+    /// `newFinalizedHeaders` subscribers.
+    finalized_header_subscribers: HashMap<String, Sender<String>>,
+    /// `newVotes` subscribers.
+    vote_subscribers: HashMap<String, Sender<String>>,
+    /// `transactionReceipts` subscribers: `(sender, Option<remaining_tx_hashes>, grace_cancel)`.
+    receipt_subscribers: HashMap<String, ReceiptSubscriber>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
+}
+
+struct ReceiptSubscriber {
+    sender: Sender<String>,
+    pending: Option<HashSet<H256>>,
+    grace_started: bool,
 }
 
 /// Messages understood by the [`SubscriptionManager`].
@@ -214,6 +226,29 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
         filter: LogSubscriptionFilter,
     ) -> Response<Option<String>>;
 
+    /// Broadcast a newly finalized block header to `newFinalizedHeaders` subscribers.
+    fn new_finalized_header(&self, header: BlockHeader) -> Result<(), ActorError>;
+
+    /// Broadcast a serialized vote envelope JSON string to `newVotes` subscribers.
+    fn new_vote(&self, vote_json: String) -> Result<(), ActorError>;
+
+    /// Broadcast receipts from a newly imported block as `(tx_hash, receipt_json)` pairs
+    /// to `transactionReceipts` subscribers.
+    fn new_block_receipts(&self, receipts: Vec<(H256, String)>) -> Result<(), ActorError>;
+
+    /// Register a new `newFinalizedHeaders` subscriber.
+    fn subscribe_finalized_headers(&self, sender: Sender<String>) -> Response<Option<String>>;
+
+    /// Register a new `newVotes` subscriber.
+    fn subscribe_votes(&self, sender: Sender<String>) -> Response<Option<String>>;
+
+    /// Register a new `transactionReceipts` subscriber (empty `tx_hashes` = all receipts).
+    fn subscribe_transaction_receipts(
+        &self,
+        sender: Sender<String>,
+        tx_hashes: HashSet<H256>,
+    ) -> Response<Option<String>>;
+
     /// Register a subscriber that the caller serves with a task of its own. Returns its ID
     /// like [`Self::subscribe`], under the same global cap, and a token that is cancelled
     /// when it unsubscribes.
@@ -253,6 +288,9 @@ impl SubscriptionManager {
             pending_tx_subscriber_count: Arc::default(),
             log_subscribers: HashMap::new(),
             task_subscribers: HashMap::new(),
+            finalized_header_subscribers: HashMap::new(),
+            vote_subscribers: HashMap::new(),
+            receipt_subscribers: HashMap::new(),
             logs,
         }
         .spawn()
@@ -432,6 +470,161 @@ impl SubscriptionManager {
     }
 
     #[request_handler]
+    async fn handle_subscribe_finalized_headers(
+        &mut self,
+        msg: subscription_manager_protocol::SubscribeFinalizedHeaders,
+        _ctx: &Context<Self>,
+    ) -> Option<String> {
+        if !self.below_cap() {
+            return None;
+        }
+        let id = generate_subscription_id();
+        self.finalized_header_subscribers
+            .insert(id.clone(), msg.sender);
+        Some(id)
+    }
+
+    #[request_handler]
+    async fn handle_subscribe_votes(
+        &mut self,
+        msg: subscription_manager_protocol::SubscribeVotes,
+        _ctx: &Context<Self>,
+    ) -> Option<String> {
+        if !self.below_cap() {
+            return None;
+        }
+        let id = generate_subscription_id();
+        self.vote_subscribers.insert(id.clone(), msg.sender);
+        Some(id)
+    }
+
+    #[request_handler]
+    async fn handle_subscribe_transaction_receipts(
+        &mut self,
+        msg: subscription_manager_protocol::SubscribeTransactionReceipts,
+        _ctx: &Context<Self>,
+    ) -> Option<String> {
+        if !self.below_cap() {
+            return None;
+        }
+        let id = generate_subscription_id();
+        let pending = (!msg.tx_hashes.is_empty()).then_some(msg.tx_hashes);
+        self.receipt_subscribers.insert(
+            id.clone(),
+            ReceiptSubscriber {
+                sender: msg.sender,
+                pending,
+                grace_started: false,
+            },
+        );
+        Some(id)
+    }
+
+    #[send_handler]
+    async fn handle_new_finalized_header(
+        &mut self,
+        msg: subscription_manager_protocol::NewFinalizedHeader,
+        _ctx: &Context<Self>,
+    ) {
+        if self.finalized_header_subscribers.is_empty() {
+            return;
+        }
+        let result = match serde_json::to_string(&RpcHeader {
+            hash: msg.header.hash(),
+            header: msg.header,
+        }) {
+            Ok(json) => json,
+            Err(e) => {
+                warn!("Failed to serialize finalized header for subscribers: {e}");
+                return;
+            }
+        };
+        fan_out_raw(&mut self.finalized_header_subscribers, &result);
+    }
+
+    #[send_handler]
+    async fn handle_new_vote(
+        &mut self,
+        msg: subscription_manager_protocol::NewVote,
+        _ctx: &Context<Self>,
+    ) {
+        if self.vote_subscribers.is_empty() {
+            return;
+        }
+        fan_out_raw(&mut self.vote_subscribers, &msg.vote_json);
+    }
+
+    #[send_handler]
+    async fn handle_new_block_receipts(
+        &mut self,
+        msg: subscription_manager_protocol::NewBlockReceipts,
+        ctx: &Context<Self>,
+    ) {
+        if self.receipt_subscribers.is_empty() || msg.receipts.is_empty() {
+            return;
+        }
+        let mut dead_ids = Vec::new();
+        let mut grace_ids = Vec::new();
+        for (sub_id, sub) in &mut self.receipt_subscribers {
+            let matched: Vec<&str> = match &sub.pending {
+                None => msg.receipts.iter().map(|(_, json)| json.as_str()).collect(),
+                Some(pending) => msg
+                    .receipts
+                    .iter()
+                    .filter(|(hash, _)| pending.contains(hash))
+                    .map(|(_, json)| json.as_str())
+                    .collect(),
+            };
+            if matched.is_empty() {
+                continue;
+            }
+            let mut payload = String::with_capacity(matched.len() * 128 + 2);
+            payload.push('[');
+            for (i, item) in matched.iter().enumerate() {
+                if i > 0 {
+                    payload.push(',');
+                }
+                payload.push_str(item);
+            }
+            payload.push(']');
+            match sub
+                .sender
+                .try_send(subscription_notification(sub_id, &payload))
+            {
+                Ok(()) => {
+                    if let Some(pending) = &mut sub.pending {
+                        for (hash, _) in &msg.receipts {
+                            pending.remove(hash);
+                        }
+                        if pending.is_empty() && !sub.grace_started {
+                            sub.grace_started = true;
+                            grace_ids.push(sub_id.clone());
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    dead_ids.push(sub_id.clone());
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    warn!(sub_id = %sub_id, "Subscriber channel full, dropping transactionReceipts notification");
+                }
+            }
+        }
+        for id in dead_ids {
+            self.receipt_subscribers.remove(&id);
+        }
+        if !grace_ids.is_empty() {
+            let actor_ref = ctx.actor_ref().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                for id in grace_ids {
+                    let _ = actor_ref.unsubscribe(id).await;
+                }
+            });
+        }
+    }
+
+    #[request_handler]
     async fn handle_unsubscribe(
         &mut self,
         msg: subscription_manager_protocol::Unsubscribe,
@@ -440,7 +633,10 @@ impl SubscriptionManager {
         let removed = self.subscribers.remove(&msg.id).is_some()
             || self.syncing_subscribers.remove(&msg.id).is_some()
             || self.pending_tx_subscribers.remove(&msg.id).is_some()
-            || self.full_pending_tx_subscribers.remove(&msg.id).is_some();
+            || self.full_pending_tx_subscribers.remove(&msg.id).is_some()
+            || self.finalized_header_subscribers.remove(&msg.id).is_some()
+            || self.vote_subscribers.remove(&msg.id).is_some()
+            || self.receipt_subscribers.remove(&msg.id).is_some();
         if removed {
             self.count_pending_tx_subscribers();
             return true;
@@ -502,6 +698,9 @@ impl SubscriptionManager {
             + self.full_pending_tx_subscribers.len()
             + self.log_subscribers.len()
             + self.task_subscribers.len()
+            + self.finalized_header_subscribers.len()
+            + self.vote_subscribers.len()
+            + self.receipt_subscribers.len()
             >= MAX_TOTAL_SUBSCRIPTIONS
         {
             warn!(
@@ -930,9 +1129,34 @@ pub(crate) fn subscription_notification(sub_id: &str, result: &str) -> String {
     notification
 }
 
-/// Generate a random hex subscription ID (16 bytes / 128 bits).
+fn fan_out_raw(subscribers: &mut HashMap<String, Sender<String>>, result: &str) {
+    let mut dead_ids = Vec::new();
+    for (sub_id, sender) in subscribers.iter() {
+        match sender.try_send(subscription_notification(sub_id, result)) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                dead_ids.push(sub_id.clone());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                warn!(sub_id = %sub_id, "Subscriber channel full, dropping notification");
+            }
+        }
+    }
+    for id in dead_ids {
+        subscribers.remove(&id);
+    }
+}
+
+/// Generate a random hex subscription ID matching `go-bsc` `rpc.encodeID`
+/// (16 random bytes, leading zero nibbles stripped, `"0x0"` if all zero).
 fn generate_subscription_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
-    format!("0x{}", hex::encode(bytes))
+    let encoded = hex::encode(bytes);
+    let trimmed = encoded.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0x0".to_string()
+    } else {
+        format!("0x{trimmed}")
+    }
 }

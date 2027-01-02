@@ -127,6 +127,8 @@ impl Serialize for StreamingBlock<'_> {
                     from: senders.get(index).copied().unwrap_or_default(),
                     hash: tx.hash(&NativeCrypto),
                     transaction_index: Some(index as u64),
+                    block_timestamp: Some(header.timestamp),
+                    effective_gas_price: tx.effective_gas_price(header.base_fee_per_gas),
                 });
             map.serialize_entry("transactions", &ListOf(transactions))?;
         } else {
@@ -453,7 +455,12 @@ impl EthSimulateRequest {
             gas_cap: context.rpc_gas_cap,
             cancelled: None,
         };
-        let remaining = SIMULATE_TIMEOUT
+        let budget = if context.rpc_evm_timeout.is_zero() {
+            SIMULATE_TIMEOUT
+        } else {
+            SIMULATE_TIMEOUT.min(context.rpc_evm_timeout)
+        };
+        let remaining = budget
             .checked_sub(started.elapsed())
             .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
@@ -823,6 +830,10 @@ mod response_oracle {
                         Some(index),
                         simulated.senders.get(index).copied().unwrap_or_default(),
                         hash,
+                    )
+                    .with_mined_block_meta(
+                        simulated.block.header.timestamp,
+                        simulated.block.header.base_fee_per_gas,
                     )
                 })
                 .collect();
@@ -2581,7 +2592,7 @@ mod integration_tests {
     async fn amsterdam_simulated_block_commits_to_its_access_list() {
         let result = simulate_amsterdam(state_creating_calls()).await.unwrap();
         let block = &result.as_array().unwrap()[0];
-        let hash = block["blockAccessListHash"]
+        let hash = block["balHash"]
             .as_str()
             .unwrap_or_else(|| panic!("no blockAccessListHash on an Amsterdam block: {block}"));
         assert_ne!(hash, "0x", "blockAccessListHash must be a real commitment");
@@ -2599,7 +2610,7 @@ mod integration_tests {
         .await
         .unwrap();
         let hash_of = |r: &Value| {
-            r.as_array().unwrap()[0]["blockAccessListHash"]
+            r.as_array().unwrap()[0]["balHash"]
                 .as_str()
                 .map(str::to_owned)
         };
@@ -2627,7 +2638,7 @@ mod integration_tests {
             }, "latest"]))
             .await
             .expect("simulation should succeed");
-            result.as_array().unwrap()[0]["blockAccessListHash"]
+            result.as_array().unwrap()[0]["balHash"]
                 .as_str()
                 .expect("an Amsterdam block commits to its access list")
                 .to_owned()
@@ -2650,7 +2661,7 @@ mod integration_tests {
         let result = simulate(state_creating_calls()).await.unwrap();
         let block = &result.as_array().unwrap()[0];
         assert!(
-            block.get("blockAccessListHash").is_none(),
+            block.get("balHash").is_none(),
             "pre-Amsterdam blocks must not carry a blockAccessListHash: {block}"
         );
     }

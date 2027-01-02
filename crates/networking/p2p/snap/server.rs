@@ -33,6 +33,29 @@ use super::proof_to_encodable;
 /// per-request lookup caps, taken here as a reference point.
 pub const MAX_SERVE_LOOKUPS: usize = 1024;
 
+/// Nodes of one storage trie looked up together before re-checking cancellation and budget.
+const STORAGE_NODES_AT_ONCE: usize = 32;
+
+/// Nibbles of the path of an account or slot.
+const KEY_NIBBLES: usize = 64;
+
+/// Decodes a compact-encoded trie node path, returning `None` if no node can exist there.
+fn decode_node_path(compact_path: &[u8]) -> Option<ethrex_trie::Nibbles> {
+    if compact_path.is_empty() {
+        return Some(ethrex_trie::Nibbles::default());
+    }
+    if compact_path.len() > KEY_NIBBLES / 2 + 1 {
+        return None;
+    }
+    let path = ethrex_trie::Nibbles::try_decode_compact(compact_path).ok()?;
+    let path = if path.is_leaf() {
+        path.slice(0, path.len() - 1)
+    } else {
+        path
+    };
+    (path.len() <= KEY_NIBBLES).then_some(path)
+}
+
 /// Shared FIFO concurrency limiter and graceful-shutdown drainer for snap serving
 /// across all inbound and outbound peer connections.
 pub type SnapServingLimiter = BlockingServingLimiter;
@@ -51,6 +74,10 @@ where
 {
     limiter
         .run_blocking(cancel, move |cancel| {
+            // The node's own blocks go first. The wait is bounded, so peers are still answered
+            // while payloads follow each other without a pause.
+            ethrex_common::utils::new_payload_priority_fence()
+                .wait_until_idle_or_cancelled(|| cancel.is_cancelled());
             work(cancel).map_err(|err| match err {
                 SnapError::Cancelled => BlockingRunError::Cancelled,
                 other => BlockingRunError::Work(other),
@@ -381,7 +408,11 @@ pub async fn process_trie_nodes_request_bounded(
             // lookups left cover.
             if storage_paths.is_empty() {
                 remaining_lookups -= 1;
-                let node = state_trie.get_node_by_compact_path(account_path)?;
+                let node = if decode_node_path(account_path).is_none() {
+                    Vec::new()
+                } else {
+                    state_trie.get_node_by_compact_path(account_path)?
+                };
                 byte_budget = byte_budget.saturating_sub(node.len() as u64);
                 nodes.push(Bytes::from(node));
             } else {
@@ -404,16 +435,28 @@ pub async fn process_trie_nodes_request_bounded(
                 {
                     let storage_trie =
                         trie_ctx.open_storage_trie(hashed_address, account_state.storage_root)?;
-                    for path in storage_paths {
+                    for some_paths in storage_paths.chunks(STORAGE_NODES_AT_ONCE) {
                         if cancel.is_cancelled() {
                             return Err(SnapError::Cancelled);
                         }
                         if byte_budget == 0 {
                             break;
                         }
-                        let node = storage_trie.get_node_by_compact_path(path)?;
-                        byte_budget = byte_budget.saturating_sub(node.len() as u64);
-                        nodes.push(Bytes::from(node));
+                        for path in some_paths {
+                            if cancel.is_cancelled() {
+                                return Err(SnapError::Cancelled);
+                            }
+                            if byte_budget == 0 {
+                                break;
+                            }
+                            let node = if decode_node_path(path).is_none() {
+                                Vec::new()
+                            } else {
+                                storage_trie.get_node_by_compact_path(path)?
+                            };
+                            byte_budget = byte_budget.saturating_sub(node.len() as u64);
+                            nodes.push(Bytes::from(node));
+                        }
                     }
                 }
             }
@@ -1250,5 +1293,44 @@ mod tests {
         assert_eq!(res.slots.len(), 1);
         assert_eq!(res.slots[0].len(), 1);
         assert!(!res.proof.is_empty());
+    }
+
+    /// A peer sends the paths, so one that no node can have SHALL not cost it the other nodes.
+    #[tokio::test]
+    async fn an_impossible_path_gives_an_empty_node_and_the_rest_is_served() {
+        let mut store = Store::new("", EngineType::InMemory).expect("store");
+        let mut alloc = std::collections::BTreeMap::new();
+        alloc.insert(
+            ethrex_common::Address::from_low_u64_be(1),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: std::collections::BTreeMap::new(),
+                balance: U256::from(100),
+                nonce: 0,
+            },
+        );
+        store
+            .add_initial_state(Genesis {
+                alloc,
+                ..Default::default()
+            })
+            .await
+            .expect("genesis");
+        let root = store.get_block_header(0).unwrap().unwrap().state_root;
+        let nodes = process_trie_nodes_request(
+            GetTrieNodes {
+                id: 1,
+                root_hash: root,
+                paths: vec![vec![vec![1; 57].into()], vec![Bytes::new()]],
+                bytes: u64::MAX,
+            },
+            store,
+        )
+        .await
+        .unwrap()
+        .nodes;
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].is_empty());
+        assert_eq!(H256(keccak_hash(&nodes[1])), root);
     }
 }

@@ -232,7 +232,15 @@ async fn write_notifications<T: MessageTransport + Send>(
 /// Parses a message into a request or a batch, or returns the error response to send:
 /// `-32700` for malformed JSON, `-32600` for JSON that is not a request, and the errors
 /// of [`check_message`].
+#[cfg(test)]
 pub(crate) fn parse_message(message: &str) -> Result<RpcRequestWrapper, String> {
+    parse_message_with_limit(message, MAX_BATCH_SIZE)
+}
+
+pub(crate) fn parse_message_with_limit(
+    message: &str,
+    max_batch_size: usize,
+) -> Result<RpcRequestWrapper, String> {
     let wrapper: RpcRequestWrapper = match serde_json::from_str(message) {
         Ok(wrapper) => wrapper,
         // Tell -32700 Parse error (malformed JSON) from -32600 Invalid Request (valid JSON,
@@ -244,7 +252,7 @@ pub(crate) fn parse_message(message: &str) -> Result<RpcRequestWrapper, String> 
         }
         Err(_) => return Err(invalid_request_response()),
     };
-    check_message(wrapper)
+    check_message_with_limit(wrapper, max_batch_size)
 }
 
 /// The response to a message that is not JSON.
@@ -261,11 +269,16 @@ pub(crate) fn invalid_request_response() -> String {
 /// empty or oversize batch, and the limit error for a batch over the `eth_getProof` key
 /// cap.
 pub(crate) fn check_message(wrapper: RpcRequestWrapper) -> Result<RpcRequestWrapper, String> {
+    check_message_with_limit(wrapper, MAX_BATCH_SIZE)
+}
+
+pub(crate) fn check_message_with_limit(
+    wrapper: RpcRequestWrapper,
+    max_batch_size: usize,
+) -> Result<RpcRequestWrapper, String> {
     if let RpcRequestWrapper::Multiple(requests) = &wrapper {
-        // Per JSON-RPC 2.0 spec, an empty batch is an invalid request. An oversize
-        // one was only parsed up to `MAX_BATCH_SIZE + 1` requests, so it must be
-        // rejected rather than served partially.
-        if requests.is_empty() || requests.len() > MAX_BATCH_SIZE {
+        // Per JSON-RPC 2.0 spec, an empty batch is an invalid request.
+        if requests.is_empty() || (max_batch_size > 0 && requests.len() > max_batch_size) {
             return Err(invalid_request_response());
         }
         if let Some(err) = batch_proof_keys_error(requests) {

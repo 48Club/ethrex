@@ -54,7 +54,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub const BASE_PRICE_IN_WEI: u64 = 10_u64.pow(9);
 pub const TEST_GENESIS: &str = include_str!("../../../fixtures/genesis/l1.json");
 
-fn test_header(block_num: u64) -> BlockHeader {
+pub(crate) fn test_header(block_num: u64) -> BlockHeader {
     BlockHeader {
         parent_hash: H256::from_str(
             "0x1ac1bf1eef97dc6b03daba5af3b89881b7ae4bc1600dc434f450a9ec34d44999",
@@ -602,6 +602,14 @@ fn context_with(
         ws: None,
         log_query_limits: Default::default(),
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
+        ws_allowed_namespaces: Arc::new(all_namespaces_for_tests()),
+        rpc_evm_timeout: crate::DEFAULT_RPC_EVM_TIMEOUT,
+        rpc_tx_fee_cap: crate::DEFAULT_RPC_TX_FEE_CAP,
+        rpc_allow_unprotected_txs: false,
+        rpc_tx_sync_default_timeout: crate::DEFAULT_RPC_TX_SYNC_TIMEOUT,
+        rpc_tx_sync_max_timeout: crate::DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT,
+        rpc_log_query_limit: 0,
+        rpc_security: Default::default(),
         result_cache: Default::default(),
         quotes: Default::default(),
         custom_rpc_handler: None,

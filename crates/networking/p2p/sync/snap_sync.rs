@@ -1164,18 +1164,22 @@ async fn anchored_history(
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
         let fetch_fut = async {
+            let loads = crate::peer_handler::HeaderLoads::default();
+            let count = crate::snap::constants::MAX_HEADER_CHUNK.saturating_add(1);
             let mut req_fut = Box::pin(peers.request_headers_at_height(
                 next,
                 target,
                 head.number,
                 SystemTime::now(),
+                count,
+                &loads,
             ));
             let mut last_downloaded = METRICS.downloaded_headers.get();
             let mut last_progress = Instant::now();
-            loop {
+            let slots = loop {
                 tokio::select! {
-                    _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
-                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
+                    _ = tx.closed() => return Ok(FetchOutcome::Cancelled),
+                    res = &mut req_fut => break res.map_err(SyncError::from)?,
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -1194,11 +1198,31 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break Ok(FetchOutcome::Batch(None));
+                            return Ok(FetchOutcome::Batch(None));
                         }
                     }
                 }
-            }
+            };
+            drop(req_fut);
+            let Some(mut slots) = slots else {
+                return Ok(FetchOutcome::Batch(None));
+            };
+            let reaches_head = slots
+                .last()
+                .is_some_and(|slot| slot.end() > head.number);
+            let end = reaches_head.then_some(target);
+            let linked = peers
+                .link_headers(
+                    &mut slots,
+                    None,
+                    end,
+                    true,
+                    &loads,
+                    crate::peer_handler::HEADER_LINK_PATIENCE,
+                )
+                .await
+                .map_err(SyncError::from)?;
+            Ok(FetchOutcome::Batch(Some(linked.headers)))
         };
         let persist_fut = async {
             if let Some(pw) = write_in_flight {
@@ -2089,15 +2113,12 @@ async fn sequential_snap(
             Some(hdr) => Some(hdr),
             None => match pending_block.as_ref() {
                 Some(b) => Some(b.header.clone()),
-                None if current_head_number > 0 => match peers
-                    .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                    .await
-                {
-                    Ok(HeaderFetchOutcome::Headers(headers)) => {
-                        headers.into_iter().find(|hdr| hdr.hash() == sync_head)
-                    }
-                    _ => None,
-                },
+                None if current_head_number > 0 => {
+                    request_enough_headers_below(peers.clone(), &store, &target, sync_head, 1)
+                        .await
+                        .into_iter()
+                        .next()
+                }
                 None => None,
             },
         },
@@ -2929,7 +2950,7 @@ async fn sequential_snap(
             uncommitted_escalation,
             &pivot_header,
             target.current_head(),
-            |head| request_headers_below(peers.clone(), head),
+            |head| request_replacement_pivot_headers(peers.clone(), &store, &target, head),
         )
         .await
         else {
@@ -3045,7 +3066,9 @@ async fn sequential_snap(
                 viability_header: fresh_viability_header,
                 offer,
             },
-            move |head| request_headers_below(viability_peers.clone(), head),
+            |head| {
+                request_replacement_pivot_headers(viability_peers.clone(), &store, &target, head)
+            },
         )
         .await?;
         match reproof {
@@ -3469,6 +3492,7 @@ fn log_snap_sync_complete_telemetry(
         hedges_won = final_report.hedges_won,
         "Snap sync complete separated telemetry summary"
     );
+    crate::snap::telemetry::WIRE_BYTES.log();
 }
 
 async fn cleanup_scratch_dir(dir: &Path, cancel: tokio_util::sync::CancellationToken) {
@@ -7499,6 +7523,7 @@ async fn ensure_contiguous_pivot_chain(
     let mut p2p_cache: std::collections::HashMap<H256, BlockHeader> =
         std::collections::HashMap::new();
     let mut p2p_batches: usize = 0;
+    let mut failed_requests: u64 = 0;
     const LOCAL_REHYDRATE_BATCH: usize = 4_096;
     const MAX_REBUILD_P2P_BATCHES: usize = 32;
 
@@ -7638,12 +7663,13 @@ async fn ensure_contiguous_pivot_chain(
                 let Some(peer_handler) = peers.as_deref_mut() else {
                     return Ok(None);
                 };
-                p2p_batches += 1;
                 match peer_handler
                     .request_block_headers_from_hash(cursor, BlockRequestOrder::NewToOld)
                     .await
                 {
                     Ok(HeaderFetchOutcome::Headers(headers)) if !headers.is_empty() => {
+                        p2p_batches += 1;
+                        failed_requests = 0;
                         if stage_in_fullsync {
                             // Uncommitted Full->Snap escalation preflight: persist ancestry
                             // headers into `FULLSYNC_HEADERS` (separate from `HEADERS` /
@@ -7662,7 +7688,26 @@ async fn ensure_contiguous_pivot_chain(
                             return Ok(None);
                         }
                     }
-                    _ => return Ok(None),
+                    // One peer that fails or sends other headers must not end the cycle: the same
+                    // header is asked for again, from another peer.
+                    Ok(outcome) => {
+                        failed_requests += 1;
+                        if failed_requests >= MAX_HEADER_FETCH_ATTEMPTS {
+                            warn!(
+                                number = expected_num,
+                                hash = %format!("{cursor:#x}"),
+                                attempts = failed_requests,
+                                reason = outcome.failure_reason(),
+                                "No peer sent a missing header below the snap pivot"
+                            );
+                            return Ok(None);
+                        }
+                        wait_for_next_header_peer(target, &outcome).await;
+                    }
+                    Err(error) => {
+                        warn!(%error, "Could not ask for a missing header below the snap pivot");
+                        return Ok(None);
+                    }
                 }
             }
             LocalBatchOutcome::Invalid => return Ok(None),
@@ -9587,16 +9632,65 @@ fn replacement_pivot_distance() -> u64 {
     PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2)
 }
 
-/// Asks a peer for `head` and the headers below it, newest first, or returns none when no peer
-/// serves them.
-async fn request_headers_below(mut peers: PeerHandler, head: H256) -> Vec<BlockHeader> {
-    match peers
-        .request_block_headers_from_hash(head, BlockRequestOrder::NewToOld)
-        .await
-    {
-        Ok(HeaderFetchOutcome::Headers(headers)) => headers,
-        _ => Vec::new(),
+/// Waits before headers are asked for again after `failed`. Ends early if the cycle is cancelled.
+async fn wait_for_next_header_peer(
+    target: &super::full::SyncTargetGuard,
+    failed: &HeaderFetchOutcome,
+) {
+    let delay = match failed {
+        HeaderFetchOutcome::NoPeerAvailable => Duration::from_secs(2),
+        _ => Duration::from_millis(250),
+    };
+    tokio::select! {
+        biased;
+        () = target.cancel_token().cancelled() => {}
+        () = tokio::time::sleep(delay) => {}
     }
+}
+
+/// `head` and the headers below it, down to the pivot that would replace a stale one.
+async fn request_replacement_pivot_headers(
+    peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+) -> Vec<BlockHeader> {
+    let distance = usize::try_from(replacement_pivot_distance()).unwrap_or(usize::MAX);
+    request_enough_headers_below(peers, store, target, head, distance.saturating_add(1)).await
+}
+
+/// `head` and the headers below it, newest first, at least `count` or down to genesis. A peer that fails
+/// or sends fewer proves nothing, so others are asked, up to a limit. Then it returns none.
+async fn request_enough_headers_below(
+    mut peers: PeerHandler,
+    store: &Store,
+    target: &super::full::SyncTargetGuard,
+    head: H256,
+    count: usize,
+) -> Vec<BlockHeader> {
+    for _ in 0..MAX_HEADER_FETCH_ATTEMPTS {
+        if target.is_cancelled() || store.fcu_epoch() != target.target_fcu_epoch {
+            break;
+        }
+        let outcome = match peers
+            .request_block_headers_from_hash(head, BlockRequestOrder::NewToOld)
+            .await
+        {
+            Ok(HeaderFetchOutcome::Headers(headers))
+                if headers.len() >= count
+                    || headers.last().is_some_and(|header| header.number == 0) =>
+            {
+                return headers;
+            }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(%error, %head, "Could not ask for headers of the sync target");
+                break;
+            }
+        };
+        wait_for_next_header_peer(target, &outcome).await;
+    }
+    Vec::new()
 }
 
 /// The header whose freshness decides whether a cycle escalating from full sync may drop the

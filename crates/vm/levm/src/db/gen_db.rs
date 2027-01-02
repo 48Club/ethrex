@@ -619,6 +619,12 @@ pub struct GeneralizedDatabase {
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
     /// Optional downstream chain custom precompile provider (e.g. BNB Smart Chain).
     pub custom_precompiles: Option<Arc<dyn crate::precompiles::CustomPrecompiles>>,
+    /// Optional simulation override for `env.prev_randao` (e.g. BSC exposes `header.difficulty`).
+    pub prev_randao_override: Option<H256>,
+    /// Optional simulation override for `env.base_blob_fee_per_gas`.
+    pub base_blob_fee_override: Option<U256>,
+    /// Optional cooperative cancellation flag polled by `VM` during RPC simulations.
+    pub cancel_flag: Option<Arc<core::sync::atomic::AtomicBool>>,
     /// Simulation-only: lets the block's system calls apply what the canonical system contracts
     /// do without interpreting their code. Off on every consensus path: the interpreter reads
     /// the contracts' code from the store, and an execution witness records those reads.
@@ -1028,6 +1034,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store,
             precompile_moves,
             custom_precompiles,
+            prev_randao_override,
+            base_blob_fee_override,
+            cancel_flag,
             native_system_contracts: _,
             current_accounts_peak_cap,
             codes_peak_cap,
@@ -1048,6 +1057,9 @@ impl GeneralizedDatabase {
         drop(lazy_bal);
         drop(precompile_moves);
         drop(custom_precompiles);
+        let _ = prev_randao_override;
+        let _ = base_blob_fee_override;
+        drop(cancel_flag);
         drop(deployed_code_cache);
 
         DeferredDatabaseCaches {
@@ -1094,6 +1106,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
@@ -1176,6 +1191,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap,
             codes_peak_cap,
@@ -1226,6 +1244,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
@@ -1310,6 +1331,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
@@ -1943,25 +1967,13 @@ impl GeneralizedDatabase {
 
     /// Gets code immutably given the code hash.
     /// Use this only inside of the VM, when we don't surely know if the code is in the cache or not
+    /// CALL-family handlers load their targets separately, see `insert_call_target`.
     /// But e.g. in `get_state_transitions` just do `db.codes.get(code_hash)` because we know for sure code is there.
     pub fn get_code(&mut self, code_hash: H256) -> Result<&Code, InternalError> {
-        Self::get_code_split(&mut self.codes, self.store.as_ref(), code_hash)
-    }
-
-    /// Field-splitting variant of [`Self::get_code`] that borrows only `codes` and `store`,
-    /// allowing callers (e.g. CALL-family handlers) to keep the `&Code` borrow live across
-    /// disjoint `GeneralizedDatabase` / `VM` field accesses and defer `Code::clone()` past
-    /// gas, capacity, depth, and precompile checks with zero extra hash probes.
-    #[inline]
-    pub(crate) fn get_code_split<'a>(
-        codes: &'a mut SeededHashMap<H256, Code>,
-        store: &dyn Database,
-        code_hash: H256,
-    ) -> Result<&'a Code, InternalError> {
-        match codes.entry(code_hash) {
+        match self.codes.entry(code_hash) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let code = store.get_account_code(code_hash)?;
+                let code = self.store.get_account_code(code_hash)?;
                 Ok(entry.insert(code))
             }
         }
