@@ -619,6 +619,12 @@ pub struct GeneralizedDatabase {
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
     /// Optional downstream chain custom precompile provider (e.g. BNB Smart Chain).
     pub custom_precompiles: Option<Arc<dyn crate::precompiles::CustomPrecompiles>>,
+    /// Optional simulation override for `env.prev_randao` (e.g. BSC exposes `header.difficulty`).
+    pub prev_randao_override: Option<H256>,
+    /// Optional simulation override for `env.base_blob_fee_per_gas`.
+    pub base_blob_fee_override: Option<U256>,
+    /// Optional cooperative cancellation flag polled by `VM` during RPC simulations.
+    pub cancel_flag: Option<Arc<core::sync::atomic::AtomicBool>>,
     /// Simulation-only: lets the block's system calls apply what the canonical system contracts
     /// do without interpreting their code. Off on every consensus path: the interpreter reads
     /// the contracts' code from the store, and an execution witness records those reads.
@@ -1028,6 +1034,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store,
             precompile_moves,
             custom_precompiles,
+            prev_randao_override,
+            base_blob_fee_override,
+            cancel_flag,
             native_system_contracts: _,
             current_accounts_peak_cap,
             codes_peak_cap,
@@ -1048,6 +1057,9 @@ impl GeneralizedDatabase {
         drop(lazy_bal);
         drop(precompile_moves);
         drop(custom_precompiles);
+        let _ = prev_randao_override;
+        let _ = base_blob_fee_override;
+        drop(cancel_flag);
         drop(deployed_code_cache);
 
         DeferredDatabaseCaches {
@@ -1094,6 +1106,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
@@ -1176,6 +1191,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap,
             codes_peak_cap,
@@ -1226,6 +1244,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
@@ -1310,6 +1331,9 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             custom_precompiles: None,
+            prev_randao_override: None,
+            base_blob_fee_override: None,
+            cancel_flag: None,
             native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,

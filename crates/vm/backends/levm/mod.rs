@@ -23844,11 +23844,21 @@ impl LEVM {
         // 0x45 return a number that appears nowhere on chain.
         let mut env = env_from_generic(tx, block_header, db, vm_type)?;
         env.disable_execution_gas_cap = execution_gas_cap == ExecutionGasCap::Lifted;
+        if let Some(prev_randao) = db.prev_randao_override {
+            env.prev_randao = Some(prev_randao);
+        }
+        if let Some(base_blob_fee) = db.base_blob_fee_override {
+            env.base_blob_fee_per_gas = Some(base_blob_fee);
+        }
 
         adjust_disabled_base_fee(&mut env);
 
+        let cancel_flag = db.cancel_flag.clone();
         let converted_tx = generic_tx_to_transaction(tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, stateless_validator)?;
+        if let Some(ref flag) = cancel_flag {
+            vm.cancel_atomic = Some(ethrex_levm::vm::AtomicCancel::from_flag(flag));
+        }
 
         vm.execute()
             .map(|value| value.into())
@@ -24338,9 +24348,16 @@ impl LEVM {
             return Err(TxValidationError::Type1TxPreFork.into());
         }
         let mut env = env_from_generic(&tx, header, db, vm_type)?;
+        if let Some(prev_randao) = db.prev_randao_override {
+            env.prev_randao = Some(prev_randao);
+        }
+        if let Some(base_blob_fee) = db.base_blob_fee_override {
+            env.base_blob_fee_per_gas = Some(base_blob_fee);
+        }
 
         adjust_disabled_base_fee(&mut env);
 
+        let cancel_flag = db.cancel_flag.clone();
         // The answer leaves out the sender, the recipient and the precompiles without a storage
         // key, so the request's own entries for them go before the first run: their intrinsic
         // gas could fail a call that has just enough gas for the list it gets. The list of a
@@ -24356,6 +24373,9 @@ impl LEVM {
         for _ in 0..MAX_ACCESS_LIST_RUNS {
             let converted_tx = generic_tx_to_transaction(&tx)?;
             let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+            if let Some(ref flag) = cancel_flag {
+                vm.cancel_atomic = Some(ethrex_levm::vm::AtomicCancel::from_flag(flag));
+            }
             // What a reverted call or a failed transaction accessed is listed too, and so are
             // the coinbase and a precompile address that a state override made an ordinary
             // account.

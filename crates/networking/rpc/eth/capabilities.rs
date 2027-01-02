@@ -1,4 +1,5 @@
 //! `eth_capabilities` (execution-apis #755).
+#![allow(dead_code)]
 
 use ethrex_common::{constants::EMPTY_TRIE_HASH, types::BlockHeader};
 use ethrex_storage::{Store, error::StoreError};
@@ -170,16 +171,7 @@ mod tests {
     use ethrex_storage::{BackfilledBlock, EngineType};
 
     async fn capabilities(context: &RpcApiContext) -> Value {
-        let request: crate::utils::RpcRequest = serde_json::from_value(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_capabilities",
-            "params": [],
-        }))
-        .unwrap();
-        crate::rpc::map_http_requests(&request, context.clone())
-            .await
-            .unwrap()
+        CapabilitiesRequest.handle(context.clone()).await.unwrap()
     }
 
     async fn add_block_with_state_root(storage: &Store, state_root: H256) -> BlockHeader {

@@ -345,6 +345,12 @@ pub enum RpcNamespace {
     /// Swap quotes from the node's own pool engine. Disabled by default.
     #[cfg(feature = "quote")]
     Quote,
+    /// BSC Parlia PoSA consensus inspection methods (`parlia_*`).
+    Parlia,
+    /// BSC local block production control methods (`miner_*`).
+    Miner,
+    /// BSC MEV inspection methods (`mev_*`).
+    Mev,
 }
 
 impl RpcNamespace {
@@ -364,6 +370,9 @@ impl RpcNamespace {
             RpcNamespace::Testing => "testing",
             #[cfg(feature = "quote")]
             RpcNamespace::Quote => "quote",
+            RpcNamespace::Parlia => "parlia",
+            RpcNamespace::Miner => "miner",
+            RpcNamespace::Mev => "mev",
         }
     }
 
@@ -380,6 +389,9 @@ impl RpcNamespace {
             "testing" => Some(RpcNamespace::Testing),
             #[cfg(feature = "quote")]
             "quote" => Some(RpcNamespace::Quote),
+            "parlia" => Some(RpcNamespace::Parlia),
+            "miner" => Some(RpcNamespace::Miner),
+            "mev" => Some(RpcNamespace::Mev),
             _ => None,
         }
     }

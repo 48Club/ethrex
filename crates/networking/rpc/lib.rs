@@ -98,11 +98,14 @@ pub use makers::follow_makers;
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
     AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, AuthRpcShutdownHandle, BlockWorkerChannel,
-    BoundRpc, CustomRpcHandler, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP,
-    PreboundRpcListeners, Quotes, RpcRole, RpcStartupError, bind_api, bind_api_with_custom_handler,
-    bind_api_with_listeners, bind_listener, dispatch_builtin_request_value,
-    probe_listener_available, serve_read_only_http_request, serve_read_only_http_request_with,
-    start_api, start_block_executor,
+    BoundRpc, CustomRpcHandler, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
+    DEFAULT_BATCH_RESPONSE_MAX_SIZE, DEFAULT_HTTP_BODY_LIMIT, DEFAULT_HTTP_WRITE_TIMEOUT,
+    DEFAULT_RPC_EVM_TIMEOUT, DEFAULT_RPC_GAS_CAP, DEFAULT_RPC_TX_FEE_CAP,
+    DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT, DEFAULT_RPC_TX_SYNC_TIMEOUT, PreboundRpcListeners,
+    PublicRpcSecurityConfig, Quotes, RpcRole, RpcStartupError, bind_api,
+    bind_api_with_custom_handler, bind_api_with_listeners, bind_api_with_security, bind_listener,
+    dispatch_builtin_request_value, probe_listener_available, serve_read_only_http_request,
+    serve_read_only_http_request_with, start_api, start_block_executor,
 };
 pub use server::{
     HttpServerConfig, serve as serve_http,

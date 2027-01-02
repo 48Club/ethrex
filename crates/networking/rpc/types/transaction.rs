@@ -1,5 +1,5 @@
 use crate::{
-    types::flat::{FlatFields, HexU64Opt},
+    types::flat::HexU64Opt,
     utils::RpcErr,
 };
 use ethrex_common::{
@@ -29,6 +29,14 @@ pub struct RpcTransaction {
     pub hash: H256,
     #[serde(with = "serde_utils::u64::hex_str_opt")]
     transaction_index: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_utils::u64::hex_str_opt"
+    )]
+    block_timestamp: Option<u64>,
+    #[serde(skip)]
+    effective_gas_price: Option<ethrex_common::U256>,
 }
 
 impl Serialize for RpcTransaction {
@@ -40,6 +48,8 @@ impl Serialize for RpcTransaction {
             from: self.from,
             hash: self.hash,
             transaction_index: self.transaction_index,
+            block_timestamp: self.block_timestamp,
+            effective_gas_price: self.effective_gas_price,
         }
         .serialize(serializer)
     }
@@ -53,6 +63,8 @@ pub(crate) struct RpcTransactionRef<'a> {
     pub(crate) from: Address,
     pub(crate) hash: H256,
     pub(crate) transaction_index: Option<u64>,
+    pub(crate) block_timestamp: Option<u64>,
+    pub(crate) effective_gas_price: Option<ethrex_common::U256>,
 }
 
 impl Serialize for RpcTransactionRef<'_> {
@@ -64,12 +76,20 @@ impl Serialize for RpcTransactionRef<'_> {
             from,
             hash,
             transaction_index,
+            block_timestamp,
+            effective_gas_price,
         } = self;
         // The transaction's own fields vary with its type, so the length is not given.
         let mut map = serializer.serialize_map(None)?;
-        tx.serialize(FlatFields(&mut map))?;
+        tx.serialize(crate::types::flat::FlatTxFields {
+            map: &mut map,
+            gas_price_override: *effective_gas_price,
+        })?;
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
+        if let Some(ts) = block_timestamp {
+            map.serialize_entry("blockTimestamp", &crate::types::flat::HexU64(*ts))?;
+        }
         map.serialize_entry("from", from)?;
         map.serialize_entry("hash", hash)?;
         map.serialize_entry("transactionIndex", &HexU64Opt(*transaction_index))?;
@@ -78,6 +98,18 @@ impl Serialize for RpcTransactionRef<'_> {
 }
 
 impl RpcTransaction {
+    /// Attaches mined-block metadata (`blockTimestamp` and effective `gasPrice` for
+    /// dynamic-fee transactions), matching `go-bsc v1.8.3`.
+    pub fn with_mined_block_meta(
+        mut self,
+        block_timestamp: u64,
+        base_fee_per_gas: Option<u64>,
+    ) -> Self {
+        self.block_timestamp = Some(block_timestamp);
+        self.effective_gas_price = self.tx.effective_gas_price(base_fee_per_gas);
+        self
+    }
+
     pub fn build(
         tx: Transaction,
         block_number: Option<BlockNumber>,
@@ -94,6 +126,8 @@ impl RpcTransaction {
             from,
             hash,
             transaction_index,
+            block_timestamp: None,
+            effective_gas_price: None,
         })
     }
 
@@ -135,6 +169,8 @@ impl RpcTransaction {
             from,
             hash,
             transaction_index: transaction_index.map(|n| n as u64),
+            block_timestamp: None,
+            effective_gas_price: None,
         }
     }
 }

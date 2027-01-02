@@ -165,7 +165,12 @@ pub struct BlockHeader {
     #[rkyv(with=crate::rkyv_utils::OptionH256Wrapper)]
     pub requests_hash: Option<H256>,
     // Amsterdam fork fields (EIP-7928)
-    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    #[serde(
+        rename = "balHash",
+        alias = "blockAccessListHash",
+        skip_serializing_if = "Option::is_none",
+        default = "Option::default"
+    )]
     #[rkyv(with=crate::rkyv_utils::OptionH256Wrapper)]
     pub block_access_list_hash: Option<H256>,
     #[serde(

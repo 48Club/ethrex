@@ -110,14 +110,20 @@ impl SyncStatus {
         }
     }
 
-    /// A `syncing` subscription's result, in reth's format: `eth_syncing`'s
-    /// with `syncing: true` added to the object.
+    /// A `syncing` subscription's result aligned with `go-bsc` (`SyncingResult`):
+    /// `false` when synced, or `{"syncing": true, "status": {"startingBlock": ..., "currentBlock": ..., "highestBlock": ...}}`.
     pub fn to_subscription_value(self) -> Value {
-        let mut value = self.to_rpc_value();
-        if let Value::Object(fields) = &mut value {
-            fields.insert("syncing".to_string(), Value::Bool(true));
+        match self {
+            Self::Synced => Value::Bool(false),
+            Self::Syncing(progress) => serde_json::json!({
+                "syncing": true,
+                "status": {
+                    "startingBlock": format!("{:#x}", progress.starting_block),
+                    "currentBlock": format!("{:#x}", progress.current_block),
+                    "highestBlock": format!("{:#x}", progress.highest_block),
+                }
+            }),
         }
-        value
     }
 }
 

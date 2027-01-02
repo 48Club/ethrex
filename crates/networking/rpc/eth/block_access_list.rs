@@ -1,16 +1,12 @@
-use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
+use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, value::RawValue};
 
 use crate::{
     RpcApiContext, RpcErr, RpcHandler,
     types::block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
 };
-
-pub struct BlockAccessListRequest {
-    pub block: BlockIdentifierOrHash,
-}
 
 pub struct RawBlockAccessListRequest {
     pub block: BlockIdentifierOrHash,
@@ -31,21 +27,6 @@ fn parse_block_param(params: &Option<Vec<Box<RawValue>>>) -> Result<BlockIdentif
         return Err(RpcErr::BadParams("Expected 1 param".to_owned()));
     }
     BlockIdentifierOrHash::parse_param(&params[0], 0)
-}
-
-impl RpcHandler for BlockAccessListRequest {
-    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        Ok(BlockAccessListRequest {
-            block: parse_block_param(params)?,
-        })
-    }
-
-    async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        match resolve_bal(&self.block, &context).await? {
-            ResolvedBal::Found(bal) => Ok(bal_to_json(&bal)),
-            ResolvedBal::UnknownBlock => Ok(Value::Null),
-        }
-    }
 }
 
 impl RpcHandler for RawBlockAccessListRequest {
@@ -178,84 +159,4 @@ async fn resolve_bal(
             "block access list for {block_hash:#x} cannot be reconstructed"
         ))),
     }
-}
-
-/// Serializes a BlockAccessList into the JSON shape defined by execution-apis
-/// `eth_getBlockAccessList` (EIP-7928): an array of AccountAccess objects with
-/// camelCase fields and per-spec hex encodings (hash32 = full 32-byte hex,
-/// quantities = no-leading-zero hex). Every entry carries all six fields, with
-/// empty change lists encoded as empty arrays.
-fn bal_to_json(bal: &BlockAccessList) -> Value {
-    Value::Array(bal.accounts().iter().map(account_to_json).collect())
-}
-
-fn account_to_json(acc: &AccountChanges) -> Value {
-    let storage_changes: Vec<Value> = acc
-        .storage_changes
-        .iter()
-        .map(|sc| {
-            let changes: Vec<Value> = sc
-                .slot_changes
-                .iter()
-                .map(|c| {
-                    json!({
-                        "index": format!("{:#x}", c.block_access_index),
-                        "value": format!("0x{:064x}", c.post_value),
-                    })
-                })
-                .collect();
-            json!({
-                "key": format!("0x{:064x}", sc.slot),
-                "changes": changes,
-            })
-        })
-        .collect();
-
-    let storage_reads: Vec<Value> = acc
-        .storage_reads
-        .iter()
-        .map(|slot| Value::String(format!("0x{:064x}", slot)))
-        .collect();
-
-    let balance_changes: Vec<Value> = acc
-        .balance_changes
-        .iter()
-        .map(|bc| {
-            json!({
-                "index": format!("{:#x}", bc.block_access_index),
-                "value": format!("{:#x}", bc.post_balance),
-            })
-        })
-        .collect();
-
-    let nonce_changes: Vec<Value> = acc
-        .nonce_changes
-        .iter()
-        .map(|nc| {
-            json!({
-                "index": format!("{:#x}", nc.block_access_index),
-                "value": format!("{:#x}", nc.post_nonce),
-            })
-        })
-        .collect();
-
-    let code_changes: Vec<Value> = acc
-        .code_changes
-        .iter()
-        .map(|cc| {
-            json!({
-                "index": format!("{:#x}", cc.block_access_index),
-                "code": format!("0x{}", hex::encode(&cc.new_code)),
-            })
-        })
-        .collect();
-
-    json!({
-        "address": format!("{:#x}", acc.address),
-        "storageChanges": storage_changes,
-        "storageReads": storage_reads,
-        "balanceChanges": balance_changes,
-        "nonceChanges": nonce_changes,
-        "codeChanges": code_changes,
-    })
 }

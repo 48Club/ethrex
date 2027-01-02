@@ -263,6 +263,37 @@ fn parse_topics_filter(raw: &str) -> Result<Option<Vec<TopicFilter>>, RpcErr> {
     }
 }
 
+impl LogsFilter {
+    /// Enforces go-bsc's `--rpc.logquerylimit` (`0` = unlimited) on addresses and per-position
+    /// topic alternatives.
+    pub(crate) fn validate_log_query_limit(&self, limit: usize) -> Result<(), RpcErr> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let addr_len = self
+            .address_filters
+            .as_ref()
+            .map_or(0, |a| a.as_ref().len());
+        if addr_len > limit {
+            return Err(RpcErr::ServerError(
+                "exceed max addresses or topics per search position".to_string(),
+            ));
+        }
+        for topic in &self.topics {
+            let count = match topic {
+                TopicFilter::Topic(_) => 1,
+                TopicFilter::Topics(list) => list.len(),
+            };
+            if count > limit {
+                return Err(RpcErr::ServerError(
+                    "exceed max addresses or topics per search position".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RpcHandler for LogsFilter {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<LogsFilter, RpcErr> {
         match params.as_deref() {
@@ -326,6 +357,7 @@ impl RpcHandler for LogsFilter {
         }
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.validate_log_query_limit(context.rpc_log_query_limit)?;
         let filtered_logs =
             fetch_logs_with_filter(self, context.storage, &context.log_query_limits).await?;
         serde_json::to_value(filtered_logs).map_err(|error| {
@@ -386,6 +418,7 @@ impl RawRpcHandler for LogsFilter {
     /// [`RpcHandler::handle`]'s logs serialized straight into the response, with no
     /// `Value` tree in between.
     async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.validate_log_query_limit(context.rpc_log_query_limit)?;
         let logs = fetch_logs(
             self,
             context.storage.clone(),

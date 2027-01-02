@@ -39,9 +39,7 @@ use crate::eth::{
         GetHeaderByNumberRequest, GetRawBlockRequest, GetRawHeaderRequest, GetRawReceipts,
         GetUncleCountRequest,
     },
-    block_access_list::{BlockAccessListRequest, RawBlockAccessListRequest},
-    call_bundle::CallBundleRequest,
-    capabilities::CapabilitiesRequest,
+    block_access_list::RawBlockAccessListRequest,
     client::{ChainId, Syncing},
     fee_market::FeeHistoryRequest,
     filter::{
@@ -938,6 +936,87 @@ impl BlockWorkerChannel {
 /// Default `--rpc.gascap`: the gas a simulation RPC may run with. The same value geth
 /// uses, and well above any mainnet block gas limit a single call could be asked to spend.
 pub const DEFAULT_RPC_GAS_CAP: u64 = 50_000_000;
+/// Default public HTTP JSON-RPC request body limit (matches go-bsc `maxRequestContentLength = 5 MiB`).
+pub const DEFAULT_HTTP_BODY_LIMIT: usize = 5 * 1024 * 1024;
+/// Default maximum total bytes of responses in one JSON-RPC batch (matches go-bsc `25_000_000`).
+pub const DEFAULT_BATCH_RESPONSE_MAX_SIZE: usize = 25_000_000;
+/// Default EVM execution timeout for public RPC calls (matches go-bsc `--rpc.evmtimeout=5s`).
+pub const DEFAULT_RPC_EVM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default transaction fee cap in native currency (ether/BNB) for RPC submissions (matches go-bsc `--rpc.txfeecap=1`).
+pub const DEFAULT_RPC_TX_FEE_CAP: f64 = 1.0;
+/// Default timeout for `eth_sendRawTransactionSync` (matches go-bsc `5s`).
+pub const DEFAULT_RPC_TX_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default max timeout for `eth_sendRawTransactionSync` (matches go-bsc `10s`).
+pub const DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default HTTP write timeout for non-WS requests (matches go-bsc `WriteTimeout = 30s`).
+pub const DEFAULT_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Public HTTP/WS transport security and DoS-limit configuration aligned with `go-bsc v1.8.3`.
+#[derive(Debug, Clone)]
+pub struct PublicRpcSecurityConfig {
+    /// Allowed `Host` header values (empty = allow all; `"*"` = allow all; go-bsc default `["localhost"]`).
+    pub http_vhosts: Vec<String>,
+    /// Allowed CORS origins (empty = CORS disabled; `"*"` = allow all).
+    pub http_cors_domains: Vec<String>,
+    /// Allowed WebSocket `Origin` header values (empty = allow only missing Origin / same-host; `"*"` = allow all).
+    pub ws_origins: Vec<String>,
+    /// Optional URL path prefix for HTTP JSON-RPC (e.g. `"/rpc"`). Empty means `"/"`.
+    pub http_prefix: String,
+    /// Optional URL path prefix for WebSocket JSON-RPC (e.g. `"/ws"`). Empty means `"/"`.
+    pub ws_prefix: String,
+    /// Maximum HTTP request body size in bytes.
+    pub http_body_limit: usize,
+    /// Maximum WebSocket incoming message/frame size in bytes.
+    pub ws_message_size_limit: usize,
+    /// Maximum number of items in a JSON-RPC batch request.
+    pub batch_request_limit: usize,
+    /// Maximum total response bytes for a single JSON-RPC batch.
+    pub batch_response_max_size: usize,
+    /// Write timeout for HTTP responses (exempts WebSocket upgrades).
+    pub http_write_timeout: Duration,
+    /// Enforce go-bsc HTTP handler semantics (`GET /` empty-query `200 OK`, `PUT`/`DELETE` `405`,
+    /// `Content-Type` `415`).
+    pub strict_http_validation: bool,
+    /// Separate allowlist for WebSocket RPC. When `None`, reuses `allowed_namespaces`.
+    pub ws_allowed_namespaces: Option<HashSet<RpcNamespace>>,
+    /// Timeout for RPC EVM simulations (`--rpc.evmtimeout`).
+    pub rpc_evm_timeout: Duration,
+    /// Transaction fee cap in ether/BNB for RPC submissions (`--rpc.txfeecap`).
+    pub rpc_tx_fee_cap: f64,
+    /// Allow non-EIP-155 unprotected transactions over RPC (`--rpc.allow-unprotected-txs`).
+    pub rpc_allow_unprotected_txs: bool,
+    /// Default timeout for `eth_sendRawTransactionSync`.
+    pub rpc_tx_sync_default_timeout: Duration,
+    /// Max timeout for `eth_sendRawTransactionSync`.
+    pub rpc_tx_sync_max_timeout: Duration,
+    /// Max log count returned by log queries (`0` = unlimited).
+    pub rpc_log_query_limit: usize,
+}
+
+impl Default for PublicRpcSecurityConfig {
+    fn default() -> Self {
+        Self {
+            http_vhosts: Vec::new(),
+            http_cors_domains: vec!["*".to_string()],
+            ws_origins: vec!["*".to_string()],
+            http_prefix: String::new(),
+            ws_prefix: String::new(),
+            http_body_limit: DEFAULT_HTTP_BODY_LIMIT,
+            ws_message_size_limit: WS_MAX_MESSAGE_SIZE,
+            batch_request_limit: MAX_BATCH_SIZE,
+            batch_response_max_size: DEFAULT_BATCH_RESPONSE_MAX_SIZE,
+            http_write_timeout: DEFAULT_HTTP_WRITE_TIMEOUT,
+            strict_http_validation: false,
+            ws_allowed_namespaces: None,
+            rpc_evm_timeout: DEFAULT_RPC_EVM_TIMEOUT,
+            rpc_tx_fee_cap: DEFAULT_RPC_TX_FEE_CAP,
+            rpc_allow_unprotected_txs: false,
+            rpc_tx_sync_default_timeout: DEFAULT_RPC_TX_SYNC_TIMEOUT,
+            rpc_tx_sync_max_timeout: DEFAULT_RPC_TX_SYNC_MAX_TIMEOUT,
+            rpc_log_query_limit: 0,
+        }
+    }
+}
 
 /// This struct contains all the dependencies that RPC handlers need to process requests,
 /// including storage access, blockchain state, P2P networking, and configuration.
@@ -975,12 +1054,28 @@ pub struct RpcApiContext {
     pub block_worker_channel: BlockWorkerChannel,
     /// WebSocket configuration. `None` when the WS server is disabled.
     pub ws: Option<WebSocketConfig>,
-    /// Set of RPC namespaces that are allowed over the public HTTP/WS endpoints.
+    /// Set of RPC namespaces that are allowed over the public HTTP endpoint.
     ///
     /// Methods belonging to namespaces not in this set return `MethodNotFound`.
     /// The `engine` namespace is always served via the authenticated RPC port
     /// and is not gated here.
     pub allowed_namespaces: Arc<HashSet<RpcNamespace>>,
+    /// Set of RPC namespaces that are allowed over the public WebSocket endpoint.
+    pub ws_allowed_namespaces: Arc<HashSet<RpcNamespace>>,
+    /// Timeout for RPC EVM simulations (`--rpc.evmtimeout`).
+    pub rpc_evm_timeout: Duration,
+    /// Transaction fee cap in ether/BNB for RPC submissions (`--rpc.txfeecap`).
+    pub rpc_tx_fee_cap: f64,
+    /// Allow non-EIP-155 unprotected transactions over RPC (`--rpc.allow-unprotected-txs`).
+    pub rpc_allow_unprotected_txs: bool,
+    /// Default timeout for `eth_sendRawTransactionSync`.
+    pub rpc_tx_sync_default_timeout: Duration,
+    /// Max timeout for `eth_sendRawTransactionSync`.
+    pub rpc_tx_sync_max_timeout: Duration,
+    /// Max log count returned by log queries (`0` = unlimited).
+    pub rpc_log_query_limit: usize,
+    /// Public HTTP/WS transport security and DoS limits.
+    pub rpc_security: Arc<PublicRpcSecurityConfig>,
     /// What `eth_getLogs` and log-filter polls may cost, and the work budget they share.
     pub log_query_limits: LogQueryLimits,
     /// Block and receipt results kept serialized for the requests that ask for them again.
@@ -1732,6 +1827,7 @@ pub async fn bind_api(
         ipc,
         None,
         None,
+        PublicRpcSecurityConfig::default(),
     )
     .await
 }
@@ -1784,6 +1880,61 @@ pub async fn bind_api_with_custom_handler(
         ipc,
         None,
         custom_rpc_handler,
+        PublicRpcSecurityConfig::default(),
+    )
+    .await
+}
+
+/// Variant of [`bind_api_with_custom_handler`] accepting explicit [`PublicRpcSecurityConfig`].
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_api_with_security(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    quotes: Quotes,
+    ipc: Option<IpcListener>,
+    custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
+    security: PublicRpcSecurityConfig,
+) -> Result<BoundRpc, RpcStartupError> {
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        quotes,
+        ipc,
+        None,
+        custom_rpc_handler,
+        security,
     )
     .await
 }
@@ -1837,6 +1988,7 @@ pub async fn bind_api_with_listeners(
         ipc,
         Some((prebound.http, prebound.authrpc, prebound.ws)),
         None,
+        PublicRpcSecurityConfig::default(),
     )
     .await
 }
@@ -1865,6 +2017,7 @@ async fn bind_api_inner(
     ipc: Option<IpcListener>,
     prebound_tcp: Option<(TcpListener, TcpListener, Option<TcpListener>)>,
     custom_rpc_handler: Option<Arc<dyn CustomRpcHandler>>,
+    security: PublicRpcSecurityConfig,
 ) -> Result<BoundRpc, RpcStartupError> {
     // Subscriptions are served on WebSocket and IPC connections alike. Without a
     // WebSocket server, IPC alone gets a manager of its own; the address it is filed
@@ -1885,6 +2038,17 @@ async fn bind_api_inner(
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
     let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
     let authrpc_log_drain = block_worker_channel.log_drain().clone();
+    let ws_allowed_namespaces = security
+        .ws_allowed_namespaces
+        .clone()
+        .unwrap_or_else(|| allowed_namespaces.clone());
+    let rpc_evm_timeout = security.rpc_evm_timeout;
+    let rpc_tx_fee_cap = security.rpc_tx_fee_cap;
+    let rpc_allow_unprotected_txs = security.rpc_allow_unprotected_txs;
+    let rpc_tx_sync_default_timeout = security.rpc_tx_sync_default_timeout;
+    let rpc_tx_sync_max_timeout = security.rpc_tx_sync_max_timeout;
+    let rpc_log_query_limit = security.rpc_log_query_limit;
+    let rpc_security = Arc::new(security);
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -1904,6 +2068,14 @@ async fn bind_api_inner(
         block_worker_channel,
         ws: subscriptions,
         allowed_namespaces: Arc::new(allowed_namespaces),
+        ws_allowed_namespaces: Arc::new(ws_allowed_namespaces),
+        rpc_evm_timeout,
+        rpc_tx_fee_cap,
+        rpc_allow_unprotected_txs,
+        rpc_tx_sync_default_timeout,
+        rpc_tx_sync_max_timeout,
+        rpc_log_query_limit,
+        rpc_security: Arc::clone(&rpc_security),
         log_query_limits,
         result_cache: Default::default(),
         quotes,
@@ -1944,36 +2116,39 @@ async fn bind_api_inner(
         );
     }
 
-    // All request headers allowed.
-    // All methods allowed.
-    // All origins allowed.
-    // All headers exposed.
-    let cors = CorsLayer::permissive();
+    let cors = build_cors_layer(&rpc_security.http_cors_domains);
 
     // Serve WebSocket on the HTTP listener when both resolve to the same address, matching
-    // geth/reth/nethermind. Merging requires exact SocketAddr equality. Conflicting
-    // configurations (duplicate or wildcard-overlapping addresses) are the caller's job to
-    // validate up front — the node CLI does so before calling — and a genuine collision
-    // still fails the corresponding bind below with a typed error.
+    // geth/reth/nethermind. Merging requires exact SocketAddr equality.
     let merged = ws.as_ref().is_some_and(|w| w.addr == http_addr);
+    let http_path = normalize_rpc_prefix(&rpc_security.http_prefix);
+    let ws_path = normalize_rpc_prefix(&rpc_security.ws_prefix);
 
-    // Root method-router: POST is JSON-RPC; when merged, a GET carrying the WebSocket
-    // upgrade is routed to the WS handler on the same listener.
-    let root = if merged {
-        post(handle_http_request).get(ws_upgrade_handler)
-    } else {
-        post(handle_http_request)
-    };
     let shared_context = Arc::new(service_context.clone());
-    let http_router = Router::new()
-        .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
-        .route(
-            "/debug/pprof/allocs/flamegraph",
-            axum::routing::get(handle_get_heap_flamegraph),
+    let mut http_router = if merged && http_path == ws_path {
+        Router::new().route(
+            &http_path,
+            post(handle_http_request)
+                .get(handle_http_get_or_ws)
+                .fallback(handle_http_method_not_allowed),
         )
-        .route("/", root)
-        .layer(cors.clone())
-        .with_state(Arc::clone(&shared_context));
+    } else {
+        let mut r = Router::new().route(
+            &http_path,
+            post(handle_http_request)
+                .get(handle_http_get)
+                .fallback(handle_http_method_not_allowed),
+        );
+        if merged {
+            r = r.route(&ws_path, axum::routing::any(ws_upgrade_handler));
+        }
+        r
+    };
+    http_router = http_router.layer(DefaultBodyLimit::max(rpc_security.http_body_limit));
+    if let Some(cors_layer) = cors.clone() {
+        http_router = http_router.layer(cors_layer);
+    }
+    let http_router = http_router.with_state(Arc::clone(&shared_context));
 
     // Consensus-liveness channel: the sender lives in the Auth-RPC handler state (so it
     // drops when the servers stop); the receiver is handed to `serve` to spawn the monitor.
@@ -2006,10 +2181,12 @@ async fn bind_api_inner(
 
     let ws_bound = match &ws {
         Some(ws_config) if !merged => {
-            let ws_router = Router::new()
-                .route("/", axum::routing::any(ws_upgrade_handler))
-                .layer(cors)
-                .with_state(Arc::clone(&shared_context));
+            let mut ws_router =
+                Router::new().route(&ws_path, axum::routing::any(ws_upgrade_handler));
+            if let Some(cors_layer) = cors {
+                ws_router = ws_router.layer(cors_layer);
+            }
+            let ws_router = ws_router.with_state(Arc::clone(&shared_context));
             let ws_listener = match prebound_ws {
                 Some(listener) => listener,
                 None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
@@ -2461,6 +2638,11 @@ impl BoundRpc {
     /// to an ephemeral `:0` port).
     pub fn authrpc_local_addr(&self) -> std::io::Result<SocketAddr> {
         self.authrpc.0.local_addr()
+    }
+
+    /// Returns the actual bound local socket address of the standalone WebSocket listener, if any.
+    pub fn ws_local_addr(&self) -> Option<std::io::Result<SocketAddr>> {
+        self.ws.as_ref().map(|(l, _)| l.local_addr())
     }
 
     /// Returns a token cancelled once the Auth-RPC server has finished draining
@@ -3201,7 +3383,7 @@ pub async fn bind_listener(
 /// Largest message, and frame, a WebSocket client may send: the HTTP request body limit and
 /// the IPC message limit, so no transport takes a larger request than the others. Responses
 /// and notifications the node sends are not bounded by it.
-pub const WS_MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
+pub const WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 
 /// `ws` with the size limits every RPC WebSocket upgrade applies to what clients send (see
 /// [`WS_MAX_MESSAGE_SIZE`]).
@@ -3210,29 +3392,200 @@ pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
         .max_frame_size(WS_MAX_MESSAGE_SIZE)
 }
 
+fn host_without_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host)
+    } else if let Some((name, _port)) = host.rsplit_once(':') {
+        name
+    } else {
+        host
+    }
+}
+
+fn is_vhost_allowed(host_header: Option<&str>, vhosts: &[String]) -> bool {
+    if vhosts.is_empty() || vhosts.iter().any(|v| v == "*") {
+        return true;
+    }
+    let Some(host) = host_header else {
+        return false;
+    };
+    let host_name = host_without_port(host).to_ascii_lowercase();
+    if host_name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    vhosts.iter().any(|v| {
+        let allowed = host_without_port(v).to_ascii_lowercase();
+        allowed == host_name
+    })
+}
+
+fn parse_origin_url(origin: &str) -> Option<(String, String, String)> {
+    let lower = origin.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("://") {
+        let parsed = reqwest::Url::parse(&lower).ok()?;
+        let scheme = parsed.scheme().to_string();
+        let host = parsed.host_str().unwrap_or_default().to_string();
+        let port = parsed.port().map(|p| p.to_string()).unwrap_or_default();
+        Some((scheme, host, port))
+    } else {
+        let (host, port) = if let Some(rest) = lower.strip_prefix('[') {
+            if let Some((h, after)) = rest.split_once(']') {
+                (h, after.strip_prefix(':').unwrap_or_default())
+            } else {
+                (lower.as_str(), "")
+            }
+        } else if let Some((h, p)) = lower.rsplit_once(':') {
+            (h, p)
+        } else {
+            (lower.as_str(), "")
+        };
+        Some((String::new(), host.to_string(), port.to_string()))
+    }
+}
+
+fn rule_allows_origin(allowed_origin: &str, browser_origin: &str) -> bool {
+    let Some((allowed_scheme, allowed_host, allowed_port)) = parse_origin_url(allowed_origin)
+    else {
+        return false;
+    };
+    let Some((browser_scheme, browser_host, browser_port)) = parse_origin_url(browser_origin)
+    else {
+        return false;
+    };
+    if !allowed_scheme.is_empty() && allowed_scheme != browser_scheme {
+        return false;
+    }
+    if !allowed_host.is_empty() && allowed_host != browser_host {
+        return false;
+    }
+    if !allowed_port.is_empty() && allowed_port != browser_port {
+        return false;
+    }
+    true
+}
+
+fn is_ws_origin_allowed(origin_header: Option<&str>, origins: &[String]) -> bool {
+    // Missing Origin header is always allowed (non-browser clients).
+    let Some(origin) = origin_header else {
+        return true;
+    };
+    let mut has_rule = false;
+    for rule in origins {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        has_rule = true;
+        if trimmed == "*" {
+            return true;
+        }
+    }
+    if !has_rule {
+        // Match go-bsc wsHandshakeValidator default when --ws.origins is empty.
+        if rule_allows_origin("http://localhost", origin) {
+            return true;
+        }
+        if let Ok(hostname) = std::env::var("HOSTNAME")
+            && !hostname.is_empty()
+            && rule_allows_origin(&format!("http://{hostname}"), origin)
+        {
+            return true;
+        }
+        return false;
+    }
+    origins
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|rule| rule_allows_origin(rule, origin))
+}
+
+fn build_cors_layer(domains: &[String]) -> Option<CorsLayer> {
+    if domains.is_empty() {
+        return None;
+    }
+    let layer = CorsLayer::new()
+        .allow_methods([
+            axum::http::Method::POST,
+            axum::http::Method::GET,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers(tower_http::cors::Any);
+    if domains.iter().any(|d| d == "*") {
+        Some(layer.allow_origin(tower_http::cors::Any))
+    } else {
+        let parsed: Vec<axum::http::HeaderValue> = domains
+            .iter()
+            .filter_map(|d| d.parse::<axum::http::HeaderValue>().ok())
+            .collect();
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(layer.allow_origin(parsed))
+        }
+    }
+}
+
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "application/json" | "application/json-rpc" | "application/jsonrequest"
+    )
+}
+
+fn normalize_rpc_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        format!("/{}", trimmed.trim_end_matches('/'))
+    }
+}
+
 /// WebSocket upgrade handler. Shared by the merged HTTP listener (as the `GET` route) and
 /// the standalone WebSocket listener. A `GET` without a valid upgrade is rejected by
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<Arc<RpcApiContext>>,
+    headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ctx))
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    if !is_ws_origin_allowed(origin, &ctx.rpc_security.ws_origins) {
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+    let limit = ctx.rpc_security.ws_message_size_limit;
+    ws.max_message_size(limit)
+        .max_frame_size(limit)
+        .on_upgrade(|socket| serve_public_websocket(socket, ctx))
 }
 
 /// Serves a public WebSocket connection as [`serve_websocket`] does, with each request
-/// served as [`dispatch_public_request`] serves it and each message as
-/// [`serve_public_message`] does, so a batch shares its account reads as over HTTP.
+/// served as [`dispatch_public_request_ws`] serves it and each message as
+/// [`serve_public_message_ws`] does, so a batch shares its account reads as over HTTP.
 async fn serve_public_websocket(mut socket: WebSocket, context: Arc<RpcApiContext>) {
     let route_context = Arc::clone(&context);
     let route = move |request: RpcRequest| {
         let context = Arc::clone(&route_context);
-        async move { dispatch_public_request(&request, &context).await }
+        async move { dispatch_public_request_for_transport(&request, &context, true).await }
     };
-    run_connection(&mut WsTransport(&mut socket), &context, &route, |wrapper| {
-        spawn_public(wrapper, Arc::clone(&context))
+    let mut transport = WsTransport::new(&mut socket, context.rpc_security.batch_request_limit);
+    run_connection(&mut transport, &context, &route, |wrapper| {
+        spawn_public_ws(wrapper, Arc::clone(&context))
     })
     .await;
+    transport.close_gracefully().await;
 }
 
 /// Graceful-shutdown future for the RPC servers: completes on SIGINT (Ctrl+C) or when
@@ -3359,6 +3712,50 @@ async fn parse_public_http_request(
     Ok(parsed)
 }
 
+async fn handle_http_get(
+    State(service_context): State<Arc<RpcApiContext>>,
+    request: Request,
+) -> Response {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if !is_vhost_allowed(host, &service_context.rpc_security.http_vhosts) {
+        return (StatusCode::FORBIDDEN, "invalid host specified").into_response();
+    }
+    if service_context.rpc_security.strict_http_validation {
+        if request.uri().query().is_none_or(str::is_empty) {
+            return StatusCode::OK.into_response();
+        }
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+async fn handle_http_get_or_ws(
+    State(service_context): State<Arc<RpcApiContext>>,
+    request: Request,
+) -> Response {
+    let is_ws_upgrade = request
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws_upgrade {
+        let headers = request.headers().clone();
+        match WebSocketUpgrade::from_request(request, &()).await {
+            Ok(ws) => ws_upgrade_handler(ws, State(service_context), headers).await,
+            Err(rejection) => rejection.into_response(),
+        }
+    } else {
+        handle_http_get(State(service_context), request).await
+    }
+}
+
+async fn handle_http_method_not_allowed() -> Response {
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
 /// Serves a public HTTP request. The body is taken as the bytes hyper read, checked to be
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
@@ -3366,14 +3763,40 @@ pub(crate) async fn handle_http_request(
     State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if !is_vhost_allowed(host, &service_context.rpc_security.http_vhosts) {
+        return (StatusCode::FORBIDDEN, "invalid host specified").into_response();
+    }
+    if service_context.rpc_security.strict_http_validation {
+        let content_type = request
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        if !is_json_content_type(content_type) {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "invalid content type, only application/json is supported",
+            )
+                .into_response();
+        }
+    }
     let parsed = match parse_public_http_request(request).await {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    json_http_response_bytes(
-        StatusCode::OK,
-        serve_public_body(&service_context, parsed).await,
-    )
+    let write_timeout = service_context.rpc_security.http_write_timeout;
+    let body_fut = serve_public_body(&service_context, parsed);
+    if !write_timeout.is_zero() {
+        match timeout(write_timeout, body_fut).await {
+            Ok(bytes) => json_http_response_bytes(StatusCode::OK, bytes),
+            Err(_) => (StatusCode::GATEWAY_TIMEOUT, "request timeout").into_response(),
+        }
+    } else {
+        json_http_response_bytes(StatusCode::OK, body_fut.await)
+    }
 }
 
 /// Serves an HTTP JSON-RPC request on a strictly read-only replica reusing the zero-clone
@@ -3604,10 +4027,27 @@ pub(crate) async fn serve_public_body(
         );
         return buf.into();
     };
-    if let Some(err) = validate_batch(&wrapper) {
+    if let Some(err) = validate_batch_with_limit(&wrapper, context.rpc_security.batch_request_limit) {
         return serde_json::to_vec(&err).unwrap_or_default().into();
     }
     serve_public_message(wrapper, context).await
+}
+
+fn validate_batch_with_limit(wrapper: &RpcRequestWrapper, max_items: usize) -> Option<Value> {
+    let RpcRequestWrapper::Multiple(requests) = wrapper else {
+        return None;
+    };
+    if requests.is_empty() {
+        return Some(null_id_error(RpcErr::InvalidRequest(
+            "empty batch is not a valid Request".to_string(),
+        )));
+    }
+    if max_items > 0 && requests.len() > max_items {
+        return Some(null_id_error(RpcErr::InvalidRequest(format!(
+            "batch too large: more than {max_items} requests"
+        ))));
+    }
+    batch_proof_keys_error(requests).map(null_id_error)
 }
 
 /// The response to a message on a public endpoint, one request or a batch, as HTTP,
@@ -3618,9 +4058,27 @@ pub(crate) async fn serve_public_message(
     wrapper: RpcRequestWrapper,
     context: &RpcApiContext,
 ) -> ResponseBytes {
+    serve_public_message_for_transport(wrapper, context, false).await
+}
+
+pub(crate) async fn serve_public_message_for_transport(
+    wrapper: RpcRequestWrapper,
+    context: &RpcApiContext,
+    is_ws: bool,
+) -> ResponseBytes {
     match wrapper {
-        RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
+        RpcRequestWrapper::Single(request) => {
+            serve_public_request_for_transport(&request, context, is_ws).await
+        }
         RpcRequestWrapper::Multiple(requests) => {
+            let max_items = context.rpc_security.batch_request_limit;
+            if max_items > 0 && requests.len() > max_items {
+                return serde_json::to_vec(&null_id_error(RpcErr::InvalidRequest(format!(
+                    "batch too large: more than {max_items} requests"
+                ))))
+                .unwrap_or_default()
+                .into();
+            }
             // A batch whose answers may depend on the order its requests run in reads no
             // account ahead of them.
             let shared_reads = if requests
@@ -3632,17 +4090,26 @@ pub(crate) async fn serve_public_message(
                 eth::account::BatchAccountReads::read(
                     requests
                         .iter()
-                        .filter(|request| public_namespace(request, context).is_ok()),
+                        .filter(|request| {
+                            public_namespace_for_transport(request, context, is_ws).is_ok()
+                        }),
                     context,
                 )
                 .await
             };
             let shared_reads = &shared_reads;
-            serve_batch(requests, |request| async move {
-                if let Some(response) = serve_shared_account_read(&request, context, shared_reads) {
+            let max_bytes = if context.rpc_security.batch_response_max_size == 0 {
+                usize::MAX
+            } else {
+                context.rpc_security.batch_response_max_size
+            };
+            serve_batch_within(max_bytes, requests, |request| async move {
+                if let Some(response) =
+                    serve_shared_account_read_for_transport(&request, context, shared_reads, is_ws)
+                {
                     return response;
                 }
-                serve_public_request(&request, context).await
+                serve_public_request_for_transport(&request, context, is_ws).await
             })
             .await
         }
@@ -3659,12 +4126,13 @@ thread_local! {
 /// [`serve_public_request`] for a request of a batch whose account `reads` holds: checked
 /// as on its own, answered from `reads`, and recorded as taking the time from the start of
 /// the batch's reads to its answer. `None` for any other request.
-fn serve_shared_account_read(
+fn serve_shared_account_read_for_transport(
     request: &RpcRequest,
     context: &RpcApiContext,
     reads: &eth::account::BatchAccountReads,
+    is_ws: bool,
 ) -> Option<ResponseBytes> {
-    if public_namespace(request, context).is_err() {
+    if public_namespace_for_transport(request, context, is_ws).is_err() {
         return None;
     }
     let (result, reads_started) = reads.answer(request)?;
@@ -3679,7 +4147,15 @@ pub(crate) async fn serve_public_request(
     request: &RpcRequest,
     context: &RpcApiContext,
 ) -> ResponseBytes {
-    let result = dispatch_public_request(request, context).await;
+    serve_public_request_for_transport(request, context, false).await
+}
+
+pub(crate) async fn serve_public_request_for_transport(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+    is_ws: bool,
+) -> ResponseBytes {
+    let result = dispatch_public_request_for_transport(request, context, is_ws).await;
     response_parts(&request.id, result)
 }
 
@@ -3784,7 +4260,6 @@ fn runs_evm(method: &str) -> bool {
         "eth_call"
             | "eth_estimateGas"
             | "eth_createAccessList"
-            | "eth_callBundle"
             | "eth_simulateV1"
             | "debug_traceCall"
             | "debug_traceTransaction"
@@ -4296,7 +4771,11 @@ pub async fn handle_websocket<F, Fut, E>(
     E: Into<RpcErrorMetadata>,
 {
     let route = &route_request;
-    run_connection(&mut WsTransport(socket), context, route, |wrapper| {
+    run_connection(
+        &mut WsTransport::new(socket, context.rpc_security.batch_request_limit),
+        context,
+        route,
+        |wrapper| {
         serve_routed(wrapper, route)
     })
     .await;
@@ -4316,7 +4795,11 @@ pub async fn serve_websocket<F, Fut, O, E>(
     E: Into<RpcErrorMetadata> + Send + 'static,
 {
     let route = route_request.clone();
-    run_connection(&mut WsTransport(&mut socket), &context, &route, |wrapper| {
+    run_connection(
+        &mut WsTransport::new(&mut socket, context.rpc_security.batch_request_limit),
+        &context,
+        &route,
+        |wrapper| {
         spawn_routed(wrapper, route_request.clone())
     })
     .await;
@@ -4324,15 +4807,84 @@ pub async fn serve_websocket<F, Fut, O, E>(
 
 /// A WebSocket as a [`MessageTransport`]: text frames are messages, other frames are
 /// skipped. Notifications are fed to the socket's write buffer, one text frame each, and
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// go out when it is flushed; everything else is flushed as it is written.
-struct WsTransport<'a>(&'a mut WebSocket);
+struct WsTransport<'a> {
+    socket: &'a mut WebSocket,
+    max_batch_size: usize,
+    ping_deadline: tokio::time::Instant,
+    awaiting_pong_since: Option<tokio::time::Instant>,
+}
+
+impl<'a> WsTransport<'a> {
+    fn new(socket: &'a mut WebSocket, max_batch_size: usize) -> Self {
+        Self {
+            socket,
+            max_batch_size,
+            ping_deadline: tokio::time::Instant::now() + WS_PING_INTERVAL,
+            awaiting_pong_since: None,
+        }
+    }
+
+    async fn close_gracefully(&mut self) {
+        let close = Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::NORMAL,
+            reason: "".into(),
+        }));
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, self.socket.send(close)).await;
+    }
+}
 
 impl MessageTransport for WsTransport<'_> {
     async fn recv(&mut self) -> Option<Result<RpcRequestWrapper, String>> {
         loop {
-            match self.0.recv().await? {
+            let next_deadline = match self.awaiting_pong_since {
+                Some(since) => since + WS_PONG_TIMEOUT,
+                None => self.ping_deadline,
+            };
+            let msg = match tokio::time::timeout_at(next_deadline, self.socket.recv()).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return None,
+                Err(_) => {
+                    if self.awaiting_pong_since.is_some() {
+                        // Peer failed to answer Ping within 30s.
+                        return None;
+                    }
+                    let ping_res = tokio::time::timeout(
+                        WS_WRITE_TIMEOUT,
+                        self.socket.send(Message::Ping(Bytes::new())),
+                    )
+                    .await;
+                    if !matches!(ping_res, Ok(Ok(()))) {
+                        return None;
+                    }
+                    let now = tokio::time::Instant::now();
+                    self.awaiting_pong_since = Some(now);
+                    self.ping_deadline = now + WS_PING_INTERVAL;
+                    continue;
+                }
+            };
+            match msg {
                 Ok(Message::Text(text)) => {
-                    return Some(crate::connection::parse_message(text.as_str()));
+                    self.ping_deadline = tokio::time::Instant::now() + WS_PING_INTERVAL;
+                    return Some(crate::connection::parse_message_with_limit(
+                        text.as_str(),
+                        self.max_batch_size,
+                    ));
+                }
+                Ok(Message::Pong(_)) => {
+                    self.awaiting_pong_since = None;
+                    self.ping_deadline = tokio::time::Instant::now() + WS_PING_INTERVAL;
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = tokio::time::timeout(
+                        WS_WRITE_TIMEOUT,
+                        self.socket.send(Message::Pong(payload)),
+                    )
+                    .await;
                 }
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => continue,
@@ -4341,11 +4893,18 @@ impl MessageTransport for WsTransport<'_> {
     }
 
     async fn send(&mut self, message: String) -> bool {
-        self.0.send(Message::Text(message.into())).await.is_ok()
+        matches!(
+            tokio::time::timeout(
+                WS_WRITE_TIMEOUT,
+                self.socket.send(Message::Text(message.into())),
+            )
+            .await,
+            Ok(Ok(()))
+        )
     }
 
     async fn feed_notifications(&mut self, entry: String) -> bool {
-        let socket: &mut WebSocket = self.0;
+        let socket: &mut WebSocket = self.socket;
         if !entry.contains('\n') {
             return futures::SinkExt::feed(socket, Message::Text(entry.into()))
                 .await
@@ -4364,7 +4923,10 @@ impl MessageTransport for WsTransport<'_> {
     }
 
     async fn flush(&mut self) -> bool {
-        futures::SinkExt::flush(&mut *self.0).await.is_ok()
+        matches!(
+            tokio::time::timeout(WS_WRITE_TIMEOUT, futures::SinkExt::flush(&mut *self.socket)).await,
+            Ok(Ok(()))
+        )
     }
 }
 
@@ -4428,6 +4990,15 @@ pub(crate) fn spawn_public(
 ) -> impl std::future::Future<Output = ResponseBytes> {
     spawn_served(wrapper, move |wrapper| async move {
         serve_public_message(wrapper, &context).await
+    })
+}
+
+pub(crate) fn spawn_public_ws(
+    wrapper: RpcRequestWrapper,
+    context: Arc<RpcApiContext>,
+) -> impl std::future::Future<Output = ResponseBytes> {
+    spawn_served(wrapper, move |wrapper| async move {
+        serve_public_message_for_transport(wrapper, &context, true).await
     })
 }
 
@@ -4548,12 +5119,10 @@ where
     match req.method.as_str() {
         "eth_subscribe" | "eth_unsubscribe" => {
             // Subscriptions are part of the `eth` namespace and must obey the
-            // same `--http.api` allowlist as regular `eth_*` requests; otherwise
-            // a node started with e.g. `--http.api web3` would still expose
-            // `eth_subscribe("newHeads")` over WS.
-            if !context.allowed_namespaces.contains(&RpcNamespace::Eth) {
+            // `--ws.api` allowlist.
+            if !context.ws_allowed_namespaces.contains(&RpcNamespace::Eth) {
                 let err: Result<Value, RpcErr> =
-                    Err(namespace_not_enabled(&req.method, RpcNamespace::Eth));
+                    Err(namespace_not_enabled_for_transport(&req.method, RpcNamespace::Eth, true));
                 return rpc_response(req.id, err).ok();
             }
             let result = if req.method == "eth_subscribe" {
@@ -4658,34 +5227,29 @@ pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
                 .await
         }
         "logs" => {
-            let filter = parse_log_subscription_filter(params.get(1).map(|v| &**v))?;
+            let filter = parse_log_subscription_filter(
+                params.get(1).map(|v| &**v),
+                context.rpc_log_query_limit,
+            )?;
             ws.subscription_manager
                 .subscribe_logs(out_tx.others().clone(), filter)
                 .await
         }
-        #[cfg(feature = "quote")]
-        "quoteRoute" => {
-            if !context.allowed_namespaces.contains(&RpcNamespace::Quote) {
-                return Err(namespace_not_enabled("quoteRoute", RpcNamespace::Quote));
-            }
-            crate::quote::subscribe_route(
-                params.get(1).map(|v| &**v),
-                context,
-                out_tx.others().clone(),
-            )
-            .await?
+        "newFinalizedHeaders" => {
+            ws.subscription_manager
+                .subscribe_finalized_headers(out_tx.others().clone())
+                .await
         }
-        #[cfg(feature = "quote")]
-        "quotePools" => {
-            if !context.allowed_namespaces.contains(&RpcNamespace::Quote) {
-                return Err(namespace_not_enabled("quotePools", RpcNamespace::Quote));
-            }
-            crate::quote::subscribe_pools(
-                params.get(1).map(|v| &**v),
-                context,
-                out_tx.others().clone(),
-            )
-            .await?
+        "newVotes" => {
+            ws.subscription_manager
+                .subscribe_votes(out_tx.others().clone())
+                .await
+        }
+        "transactionReceipts" => {
+            let tx_hashes = parse_tx_receipts_subscription_filter(params.get(1).map(|v| &**v))?;
+            ws.subscription_manager
+                .subscribe_transaction_receipts(out_tx.others().clone(), tx_hashes)
+                .await
         }
         other => {
             return Err(RpcErr::BadParams(format!(
@@ -4701,18 +5265,44 @@ pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
     Ok(Value::String(id))
 }
 
-/// geth's limits on a logs filter.
+/// go-bsc's limits on a logs filter.
 const MAX_LOG_SUBSCRIPTION_TOPICS: usize = 4;
 const MAX_LOG_SUBSCRIPTION_VALUES: usize = 1000;
+const MAX_TX_RECEIPTS_SUBSCRIPTION_HASHES: usize = 200;
+
+fn parse_tx_receipts_subscription_filter(
+    param: Option<&serde_json::value::RawValue>,
+) -> Result<HashSet<ethrex_common::H256>, RpcErr> {
+    let Some(param) = param.filter(|p| p.get() != "null") else {
+        return Ok(HashSet::new());
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TxReceiptsQuery {
+        #[serde(default)]
+        transaction_hashes: Vec<ethrex_common::H256>,
+    }
+    let query: TxReceiptsQuery = serde_json::from_str(param.get())
+        .map_err(|e| RpcErr::BadParams(format!("invalid transactionReceipts filter: {e}")))?;
+    if query.transaction_hashes.len() > MAX_TX_RECEIPTS_SUBSCRIPTION_HASHES {
+        return Err(RpcErr::ServerError(
+            "exceed max number of transaction hashes allowed per transactionReceipts subscription"
+                .to_string(),
+        ));
+    }
+    Ok(query.transaction_hashes.into_iter().collect())
+}
 
 fn parse_log_subscription_filter(
     param: Option<&serde_json::value::RawValue>,
+    log_query_limit: usize,
 ) -> Result<crate::subscription_manager::LogSubscriptionFilter, RpcErr> {
     use crate::types::block_identifier::{BlockIdentifier, BlockTag};
     let Some(param) = param.filter(|param| param.get() != "null") else {
         return Ok(Default::default());
     };
     let filter = crate::eth::logs::LogsFilter::parse(&Some(vec![param.to_owned()]))?;
+    filter.validate_log_query_limit(log_query_limit)?;
     if filter.block_hash.is_some() {
         return Err(RpcErr::BadParams(
             "logs subscriptions do not take blockHash".to_string(),
@@ -4809,11 +5399,21 @@ pub async fn handle_eth_unsubscribe(
 /// `-32601` for a method whose namespace ethrex implements but this endpoint is
 /// not configured to serve. Naming the namespace and the flag keeps a disabled
 /// allowlist from reading like an unimplemented method.
+#[cfg(test)]
 fn namespace_not_enabled(method: &str, namespace: RpcNamespace) -> RpcErr {
+    namespace_not_enabled_for_transport(method, namespace, false)
+}
+
+fn namespace_not_enabled_for_transport(
+    method: &str,
+    namespace: RpcNamespace,
+    is_ws: bool,
+) -> RpcErr {
+    let flag = if is_ws { "--ws.api" } else { "--http.api" };
     RpcErr::MethodNotServedHere {
         method: method.to_string(),
         reason: format!(
-            "the '{}' namespace is not enabled on this endpoint; add it to --http.api",
+            "the '{}' namespace is not enabled on this endpoint; add it to {flag}",
             namespace.as_prefix()
         ),
     }
@@ -4840,19 +5440,30 @@ pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Resu
 /// The namespace of a request to a public endpoint (HTTP, WebSocket, IPC), when that
 /// endpoint serves it.
 fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcNamespace, RpcErr> {
+    public_namespace_for_transport(req, context, false)
+}
+
+fn public_namespace_for_transport(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+    is_ws: bool,
+) -> Result<RpcNamespace, RpcErr> {
     let namespace = req.namespace()?;
-    // Engine is served on the authenticated port only. The CLI parser already
-    // rejects `--http.api engine`, but `allowed_namespaces` can also be built
-    // programmatically (e.g. in tests or future call sites), so HTTP dispatch
-    // must refuse Engine even if it ends up in the set. This runs *before* the
-    // allowlist check because `engine` is never in the allowlist on a real node:
-    // otherwise every `engine_*` call over HTTP would be told to add `engine` to
-    // a flag that rejects it.
+    // Engine is served on the authenticated port only.
     if namespace == RpcNamespace::Engine {
         return Err(engine_not_on_http(&req.method));
     }
-    if !context.allowed_namespaces.contains(&namespace) {
-        return Err(namespace_not_enabled(&req.method, namespace));
+    let allowed = if is_ws {
+        &context.ws_allowed_namespaces
+    } else {
+        &context.allowed_namespaces
+    };
+    if !allowed.contains(&namespace) {
+        return Err(namespace_not_enabled_for_transport(
+            &req.method,
+            namespace,
+            is_ws,
+        ));
     }
     Ok(namespace)
 }
@@ -4864,6 +5475,18 @@ pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
     context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
+    dispatch_public_request_for_transport(req, context, false).await
+}
+
+pub(crate) async fn dispatch_public_request_for_transport(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+    is_ws: bool,
+) -> Result<RpcOutput, RpcErr> {
+    // Enforce namespace allowlist BEFORE delegating to any custom RPC handler so
+    // non-public namespaces (`parlia_*`, `miner_*`, `admin_*`, `debug_*`, etc.) can
+    // never bypass `--http.api` / `--ws.api`.
+    public_namespace_for_transport(req, context, is_ws)?;
     if let Some(custom) = &context.custom_rpc_handler {
         if let Some(res) = custom.handle_raw_sync(req, context) {
             return res.map(RpcOutput::Raw);
@@ -4874,7 +5497,7 @@ pub(crate) async fn dispatch_public_request(
             return res.map(RpcOutput::Value);
         }
     }
-    dispatch_builtin_public_request(req, context).await
+    dispatch_builtin_public_request_for_transport(req, context, is_ws).await
 }
 
 /// Dispatches `req` through the built-in public JSON-RPC router and materializes its result
@@ -4884,17 +5507,18 @@ pub async fn dispatch_builtin_request_value(
     req: &RpcRequest,
     context: &RpcApiContext,
 ) -> Result<Value, RpcErr> {
-    match dispatch_builtin_public_request(req, context).await? {
+    match dispatch_builtin_public_request_for_transport(req, context, false).await? {
         RpcOutput::Value(val) => Ok(val),
         RpcOutput::Raw(raw) => serde_json::from_slice(&raw).map_err(RpcErr::from),
     }
 }
 
-async fn dispatch_builtin_public_request(
+async fn dispatch_builtin_public_request_for_transport(
     req: &RpcRequest,
     context: &RpcApiContext,
+    is_ws: bool,
 ) -> Result<RpcOutput, RpcErr> {
-    let namespace = public_namespace(req, context)?;
+    let namespace = public_namespace_for_transport(req, context, is_ws)?;
     // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
     // so public traffic cannot overlap refill or contend on flat/code/trie caches.
     let _fg_guard = (context.blockchain.has_warm_start_worker()
@@ -4924,7 +5548,6 @@ async fn dispatch_builtin_public_request(
             GetTransactionCountRequest::call_direct_unboxed(req, context).await
         }
         "eth_call" => CallRequest::call_owned(req, context).await,
-        "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
         "eth_getBlockByHash" => GetBlockByHashRequest::call_raw_unboxed(req, context).await,
@@ -4997,6 +5620,9 @@ async fn map_public_namespace(
         // exhaustive without a catch-all arm that would silently route a
         // namespace added later.
         RpcNamespace::Engine => Err(engine_not_on_http(&req.method)),
+        RpcNamespace::Parlia | RpcNamespace::Miner | RpcNamespace::Mev => {
+            Err(RpcErr::MethodNotFound(req.method.clone()))
+        }
     }
 }
 
@@ -5107,20 +5733,21 @@ pub async fn map_eth_requests(req: &RpcRequest, context: RpcApiContext) -> Resul
             GetTransactionByBlockHashAndIndexRequest::call(req, context).await
         }
         "eth_getBlockReceipts" => GetBlockReceiptsRequest::call(req, context).await,
-        "eth_getBlockAccessList" => BlockAccessListRequest::call(req, context).await,
         "eth_getTransactionByHash" => GetTransactionByHashRequest::call(req, context).await,
         "eth_getTransactionReceipt" => GetTransactionReceiptRequest::call(req, context).await,
         "eth_createAccessList" => CreateAccessListRequest::call(req, context).await,
         "eth_blockNumber" => BlockNumberRequest::call(req, context).await,
         "eth_call" => CallRequest::call(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call(req, context).await,
-        "eth_callBundle" => CallBundleRequest::call(req, context).await,
         "eth_blobBaseFee" => GetBlobBaseFee::call(req, context).await,
         "eth_getTransactionCount" => GetTransactionCountRequest::call(req, context).await,
         "eth_feeHistory" => FeeHistoryRequest::call(req, context).await,
         "eth_estimateGas" => EstimateGasRequest::call(req, context).await,
         "eth_getLogs" => LogsFilter::call(req, context).await,
         "eth_newFilter" => {
+            if let Ok(parsed) = NewFilterRequest::parse(&req.params) {
+                parsed.request_data.validate_log_query_limit(context.rpc_log_query_limit)?;
+            }
             NewFilterRequest::stateful_call(
                 req,
                 context.storage,
@@ -5166,7 +5793,6 @@ pub async fn map_eth_requests(req: &RpcRequest, context: RpcApiContext) -> Resul
             eth::max_priority_fee::MaxPriorityFee::call(req, context).await
         }
         "eth_config" => Config::call(req, context).await,
-        "eth_capabilities" => CapabilitiesRequest::call(req, context).await,
         unknown_eth_method => Err(RpcErr::MethodNotFound(unknown_eth_method.to_owned())),
     }
 }
@@ -5411,7 +6037,14 @@ pub async fn map_admin_requests(
 
 pub fn map_web3_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
-        "web3_clientVersion" => Ok(Value::String(context.node_data.client_version.to_string())),
+        "web3_clientVersion" => {
+            if !req.params.as_deref().unwrap_or_default().is_empty() {
+                return Err(RpcErr::InvalidParams(
+                    "too many arguments, want at most 0".to_owned(),
+                ));
+            }
+            Ok(Value::String(context.node_data.client_version.to_string()))
+        }
         "web3_sha3" => web3_sha3(req),
         unknown_web3_method => Err(RpcErr::MethodNotFound(unknown_web3_method.to_owned())),
     }
@@ -5430,6 +6063,9 @@ fn web3_sha3(req: &RpcRequest) -> Result<Value, RpcErr> {
     let digits = data
         .strip_prefix("0x")
         .ok_or_else(|| invalid("hex string without 0x prefix".to_owned()))?;
+    if digits.len() % 2 != 0 {
+        return Err(invalid("hex string of odd length".to_owned()));
+    }
     let data = hex::decode(digits).map_err(|e| invalid(e.to_string()))?;
     Ok(Value::String(format!(
         "0x{}",
@@ -5442,6 +6078,14 @@ pub async fn map_net_requests(req: &RpcRequest, contex: RpcApiContext) -> Result
         "net_version" => net::version(req, contex),
         "net_listening" => net::listening(req, contex),
         "net_peerCount" => net::peer_count(req, contex).await,
+        "net_nodeInfo" => {
+            if !req.params.as_deref().unwrap_or_default().is_empty() {
+                return Err(RpcErr::InvalidParams(
+                    "too many arguments, want at most 0".to_owned(),
+                ));
+            }
+            admin::node_info(contex.storage, &contex.node_data).await
+        }
         unknown_net_method => Err(RpcErr::MethodNotFound(unknown_net_method.to_owned())),
     }
 }
@@ -8416,7 +9060,7 @@ mod tests {
             "/",
             axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    let mut transport = WsTransport(&mut socket);
+                    let mut transport = WsTransport::new(&mut socket, MAX_BATCH_SIZE);
                     for entry in entries {
                         assert!(transport.feed_notifications(entry).await);
                     }
