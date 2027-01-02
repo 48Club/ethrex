@@ -23573,6 +23573,7 @@ impl LEVM {
         // Amsterdam, as `eth_call` may; with it, the EIP-8037 cap holds as for a real
         // transaction. geth: `if !sim.validate { msg.SkipExecutionGasCapCheck() }`.
         env.disable_execution_gas_cap = !validate;
+        env.disable_gas_allowance_check = !validate;
         env.trace_eth_transfers = trace_eth_transfers;
         if !validate {
             adjust_disabled_base_fee(&mut env);

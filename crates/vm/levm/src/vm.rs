@@ -147,6 +147,9 @@ pub struct Substate {
     /// any checkpoint exists, so no revert can make them cold, and `add_accessed_address`
     /// never journals them. `None` on a `Substate` not built for a transaction.
     warm_tx_addresses: Option<[Address; 3]>,
+    /// When true, EIP-2929 precompile pre-warming is disabled (used for pre-Cancun BSC system
+    /// transactions where `go-bsc` calls `state.ClearAccessList()` instead of `state.Prepare`).
+    no_prewarmed_precompiles: bool,
     /// Addresses accessed during execution (for EIP-2929 warm/cold gas costs).
     /// Precompiles are NOT stored here; they are warm by construction (see `is_warm_precompile`).
     /// Neither are the transaction-entry addresses in `warm_tx_addresses`.
@@ -226,6 +229,7 @@ impl Substate {
             fork,
             selfdestruct_set: FxHashSet::default(),
             warm_tx_addresses: None,
+            no_prewarmed_precompiles: false,
             accessed_addresses,
             accessed_storage_slots,
             has_access_list_slots,
@@ -247,6 +251,9 @@ impl Substate {
     /// (EIP-2929), exactly matching the addresses `Substate::initialize` used to pre-seed.
     #[inline]
     fn is_warm_precompile(&self, address: &Address) -> bool {
+        if self.no_prewarmed_precompiles {
+            return false;
+        }
         if address.0[..18] != [0u8; 18] {
             return false;
         }
@@ -2055,6 +2062,7 @@ impl<'a> VM<'a> {
             None => Substate::initialize(&env, tx)?,
         };
         if env.config.fork >= Fork::Berlin
+            && !(env.is_bsc_system_tx && env.config.fork < Fork::Cancun)
             && let Some(custom) = db.custom_precompiles.as_deref()
         {
             for &addr in custom.warm_addresses() {
@@ -4389,8 +4397,9 @@ impl<'a> VM<'a> {
         }
 
         if self.env.prohibit_coinbase_execution
-            && !self.current_call_frame.bytecode.is_empty()
-            && self.current_call_frame.code_address == self.env.coinbase
+            && self.current_call_frame.to == self.env.coinbase
+            && (self.current_call_frame.is_create
+                || !self.current_call_frame.bytecode.is_empty())
         {
             self.current_call_frame.gas_remaining = 0;
             return Ok(ContextResult {
@@ -6830,7 +6839,11 @@ impl Substate {
             initial_accessed_storage_slots,
             initial_access_list_addresses,
         );
-        substate.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
+        if env.is_bsc_system_tx && env.config.fork < Fork::Cancun {
+            substate.no_prewarmed_precompiles = true;
+        } else {
+            substate.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
+        }
 
         Ok(substate)
     }
@@ -6846,6 +6859,7 @@ impl Substate {
             self.selfdestruct_set.clear();
         }
         self.warm_tx_addresses = None;
+        self.no_prewarmed_precompiles = false;
         if !self.accessed_addresses.is_empty() {
             self.accessed_addresses.clear();
         }
@@ -6993,7 +7007,11 @@ impl Substate {
         self.clean_in_pool = false;
         self.fork = env.config.fork;
 
-        self.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
+        if env.is_bsc_system_tx && env.config.fork < Fork::Cancun {
+            self.no_prewarmed_precompiles = true;
+        } else {
+            self.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
+        }
         for (address, keys) in tx.access_list() {
             self.accessed_addresses.insert(*address);
             if keys.is_empty() {
@@ -10445,6 +10463,139 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             "JUMP into PUSH32-masked 0x5b must fail with InvalidJump"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn prohibit_coinbase_execution_allows_empty_eoa_and_blocks_contract_code() -> Result<(), VMError>
+    {
+        use ethrex_common::types::{AccountInfo, Code, EIP1559Transaction};
+        use rustc_hash::FxHashMap;
+
+        let sender = Address::from_low_u64_be(0x1111);
+        let coinbase = Address::from_low_u64_be(0x2222);
+        let make_db = |coinbase_code: Code| {
+            let mut initial = FxHashMap::default();
+            initial.insert(
+                sender,
+                Account {
+                    info: AccountInfo {
+                        balance: U256::from(10u64).pow(U256::from(18u64)),
+                        nonce: 0,
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    },
+                    code: Code::default(),
+                    storage: FxHashMap::default(),
+                },
+            );
+            initial.insert(
+                coinbase,
+                Account {
+                    info: AccountInfo {
+                        balance: U256::zero(),
+                        nonce: if coinbase_code.is_empty() { 0 } else { 1 },
+                        code_hash: if coinbase_code.is_empty() {
+                            *ethrex_common::constants::EMPTY_KECCAK_HASH
+                        } else {
+                            coinbase_code.hash
+                        },
+                    },
+                    code: coinbase_code,
+                    storage: FxHashMap::default(),
+                },
+            );
+            GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), initial)
+        };
+        let make_env = |fork: Fork, is_bsc_system_tx: bool| Environment {
+            origin: sender,
+            coinbase,
+            tx_nonce: 0,
+            gas_limit: 100_000,
+            block_gas_limit: 30_000_000,
+            gas_price: U256::from(1u64),
+            base_fee_per_gas: U256::from(0u64),
+            prohibit_coinbase_execution: true,
+            is_bsc_system_tx,
+            config: crate::environment::EVMConfig::new(
+                fork,
+                crate::environment::EVMConfig::canonical_values(fork),
+            ),
+            ..Default::default()
+        };
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 56,
+            nonce: 0,
+            max_fee_per_gas: U256::from(1u64),
+            max_priority_fee_per_gas: U256::from(0u64),
+            gas_limit: 100_000,
+            to: TxKind::Call(coinbase),
+            value: U256::from(1u64),
+            ..Default::default()
+        });
+
+        // Empty EOA coinbase value transfer succeeds.
+        let mut empty_db = make_db(Code::default());
+        let ok_report = VM::new(
+            make_env(Fork::Cancun, false),
+            &mut empty_db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?
+        .execute()?;
+        assert!(ok_report.is_success(), "empty coinbase transfer must succeed");
+
+        // Contract coinbase execution is prohibited.
+        let mut code_db = make_db(Code::from_bytecode(
+            Bytes::from_static(&[0x00]),
+            &ethrex_crypto::NativeCrypto,
+        ));
+        let err_report = VM::new(
+            make_env(Fork::Cancun, false),
+            &mut code_db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?
+        .execute()?;
+        assert!(!err_report.is_success(), "contract coinbase execution must fail");
+
+        // Pre-Cancun BSC system tx disables prewarming; Cancun+ enables it.
+        let mut pre_db = make_db(Code::default());
+        let pre_vm = VM::new(
+            make_env(Fork::Shanghai, true),
+            &mut pre_db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?;
+        assert!(pre_vm.substate.no_prewarmed_precompiles);
+        assert!(pre_vm.substate.warm_tx_addresses.is_none());
+        assert!(pre_vm.substate.accessed_addresses.is_empty());
+
+        let mut post_db = make_db(Code::default());
+        let post_vm = VM::new(
+            make_env(Fork::Cancun, true),
+            &mut post_db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?;
+        assert!(!post_vm.substate.no_prewarmed_precompiles);
+        assert!(
+            post_vm
+                .substate
+                .warm_tx_addresses
+                .is_some_and(|addrs| addrs.contains(&sender))
+        );
         Ok(())
     }
 }

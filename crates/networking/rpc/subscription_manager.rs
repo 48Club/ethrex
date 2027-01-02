@@ -155,6 +155,10 @@ pub struct SubscriptionManager {
     task_subscribers: HashMap<String, (Sender<String>, CancellationToken)>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
+    /// Store handle used to backfill intermediate headers during multi-block reorgs on `newHeads`.
+    store: Store,
+    /// Last canonical `(number, hash)` fanned out to `newHeads` subscribers.
+    last_new_head: Option<(BlockNumber, H256)>,
     /// Optional downstream chain extension for extra `newHeads` fields (`milliTimestamp`).
     chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
 }
@@ -255,7 +259,7 @@ impl SubscriptionManager {
         chain_extension: Option<Arc<dyn ethrex_blockchain::ChainExtension>>,
     ) -> ActorRef<SubscriptionManager> {
         let (logs, commands) = mpsc::unbounded_channel();
-        tokio::spawn(serve_log_subscriptions(store, commands));
+        tokio::spawn(serve_log_subscriptions(store.clone(), commands));
         SubscriptionManager {
             subscribers: HashMap::new(),
             syncing_subscribers: HashMap::new(),
@@ -265,6 +269,8 @@ impl SubscriptionManager {
             log_subscribers: HashMap::new(),
             task_subscribers: HashMap::new(),
             logs,
+            store,
+            last_new_head: None,
             chain_extension,
         }
         .spawn()
@@ -279,10 +285,14 @@ impl SubscriptionManager {
         let header = msg.header;
         if !self.subscribers.is_empty() {
             self.notify_new_head(&header);
+        } else {
+            self.last_new_head = Some((header.number, header.hash()));
         }
         self.log_subscribers
             .retain(|_, (sender, _)| !sender.is_closed());
-        let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
+        if !self.log_subscribers.is_empty() {
+            let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
+        }
     }
 
     #[send_handler]
@@ -525,7 +535,7 @@ impl SubscriptionManager {
         true
     }
 
-    fn notify_new_head(&mut self, header: &BlockHeader) {
+    fn emit_single_head(&mut self, header: &BlockHeader) {
         let hash = header.hash();
         let extras = match &self.chain_extension {
             Some(ext) => {
@@ -548,6 +558,47 @@ impl SubscriptionManager {
             }
         };
         fan_out(&mut self.subscribers, &result, "newHeads");
+    }
+
+    fn notify_new_head(&mut self, header: &BlockHeader) {
+        let head_hash = header.hash();
+        if self.last_new_head == Some((header.number, head_hash)) {
+            return;
+        }
+        // Fill intermediate headers on multi-block reorgs / batch catch-up so `newHeads`
+        // subscribers do not miss new canonical blocks between `last_new_head` and `header`.
+        if let Some((_prev_num, prev_hash)) = self.last_new_head
+            && header.parent_hash != prev_hash
+            && header.number > 0
+        {
+            const MAX_NEW_HEADS_BACKFILL: usize = 64;
+            let mut missing_desc: Vec<BlockHeader> = Vec::new();
+            let mut cursor_hash = header.parent_hash;
+            let mut connected = false;
+            for _ in 0..MAX_NEW_HEADS_BACKFILL {
+                if anc_is_common_ancestor(&self.store, cursor_hash, prev_hash) {
+                    connected = true;
+                    break;
+                }
+                let Ok(Some(anc)) = self.store.get_block_header_by_hash(cursor_hash) else {
+                    break;
+                };
+                let next_parent = anc.parent_hash;
+                let is_genesis = anc.number == 0;
+                missing_desc.push(anc);
+                if is_genesis {
+                    break;
+                }
+                cursor_hash = next_parent;
+            }
+            if connected {
+                for intermediate in missing_desc.into_iter().rev() {
+                    self.emit_single_head(&intermediate);
+                }
+            }
+        }
+        self.emit_single_head(header);
+        self.last_new_head = Some((header.number, head_hash));
     }
 }
 
@@ -583,9 +634,30 @@ async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedRece
         log_subscribers: HashMap::new(),
         last_head: None,
     };
-    while let Some(command) = commands.recv().await {
+    let mut pending_cmd: Option<LogsCommand> = None;
+    loop {
+        let command = match pending_cmd.take() {
+            Some(cmd) => cmd,
+            None => match commands.recv().await {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
         match command {
-            LogsCommand::NewHead(header) => notifier.new_head(&header).await,
+            LogsCommand::NewHead(mut header) => {
+                // Coalesce immediately queued back-to-back `NewHead` commands so `logs_route`
+                // handles 0.45s BSC bursts in a single pass without unbounded queue buildup.
+                while let Ok(next) = commands.try_recv() {
+                    match next {
+                        LogsCommand::NewHead(newer) => header = newer,
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
+                }
+                notifier.new_head(&header).await;
+            }
             LogsCommand::Subscribe(id, subscriber) => {
                 notifier.log_subscribers.insert(id, subscriber);
             }
@@ -597,6 +669,23 @@ async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedRece
             }
         }
     }
+}
+
+fn anc_is_common_ancestor(store: &Store, target_hash: H256, prev_hash: H256) -> bool {
+    let mut cur_hash = prev_hash;
+    for _ in 0..=64 {
+        if cur_hash == target_hash {
+            return true;
+        }
+        let Ok(Some(h)) = store.get_block_header_by_hash(cur_hash) else {
+            return false;
+        };
+        if h.number == 0 {
+            return false;
+        }
+        cur_hash = h.parent_hash;
+    }
+    false
 }
 
 struct LogsNotifier {
@@ -957,4 +1046,70 @@ fn generate_subscription_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     format!("0x{}", hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod backfill_tests {
+    use super::*;
+    use ethrex_common::types::{Block, BlockBody, BlockHeader};
+    use ethrex_storage::EngineType;
+
+    #[tokio::test]
+    async fn new_heads_backfills_intermediate_connected_headers() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 100,
+            ..Default::default()
+        };
+        let b1 = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            timestamp: 110,
+            ..Default::default()
+        };
+        let b2 = BlockHeader {
+            parent_hash: b1.hash(),
+            number: 2,
+            timestamp: 120,
+            ..Default::default()
+        };
+        let b3 = BlockHeader {
+            parent_hash: b2.hash(),
+            number: 3,
+            timestamp: 130,
+            ..Default::default()
+        };
+        for h in [&genesis, &b1, &b2, &b3] {
+            store
+                .add_block(Block::new(h.clone(), BlockBody::default()))
+                .await
+                .unwrap();
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let (logs, _commands) = mpsc::unbounded_channel();
+        let mut manager = SubscriptionManager {
+            store,
+            chain_extension: None,
+            subscribers: HashMap::from([("0x1".to_owned(), tx)]),
+            syncing_subscribers: HashMap::new(),
+            pending_tx_subscribers: HashMap::new(),
+            full_pending_tx_subscribers: HashMap::new(),
+            pending_tx_subscriber_count: Arc::default(),
+            log_subscribers: HashMap::new(),
+            task_subscribers: HashMap::new(),
+            logs,
+            last_new_head: Some((0, genesis.hash())),
+        };
+
+        manager.notify_new_head(&b3);
+
+        let mut numbers = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            numbers.push(v["params"]["result"]["number"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(numbers, vec!["0x1", "0x2", "0x3"]);
+    }
 }

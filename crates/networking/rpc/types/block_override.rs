@@ -298,8 +298,14 @@ fn invert_blob_base_fee(desired: U256, denominator: u64) -> u64 {
 fn deser_u64_hex_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let opt = Option::<String>::deserialize(d)?;
     opt.map(|s| {
-        let trimmed = s.trim_start_matches("0x");
-        u64::from_str_radix(trimmed, 16).map_err(|e| D::Error::custom(format!("invalid u64: {e}")))
+        let digits = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .ok_or_else(|| D::Error::custom(format!("invalid u64 hex prefix: {s}")))?;
+        if digits.is_empty() || digits.starts_with('+') {
+            return Err(D::Error::custom(format!("invalid u64: {s}")));
+        }
+        u64::from_str_radix(digits, 16).map_err(|e| D::Error::custom(format!("invalid u64: {e}")))
     })
     .transpose()
 }
@@ -307,9 +313,14 @@ fn deser_u64_hex_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::
 fn deser_u256_hex_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<U256>, D::Error> {
     let opt = Option::<String>::deserialize(d)?;
     opt.map(|s| {
-        let trimmed = s.trim_start_matches("0x");
-        U256::from_str_radix(trimmed, 16)
-            .map_err(|e| D::Error::custom(format!("invalid u256: {e}")))
+        let digits = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .ok_or_else(|| D::Error::custom(format!("invalid u256 hex prefix: {s}")))?;
+        if digits.is_empty() || digits.starts_with('+') {
+            return Err(D::Error::custom(format!("invalid u256: {s}")));
+        }
+        U256::from_str_radix(digits, 16).map_err(|e| D::Error::custom(format!("invalid u256: {e}")))
     })
     .transpose()
 }

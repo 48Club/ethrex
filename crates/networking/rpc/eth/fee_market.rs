@@ -61,7 +61,8 @@ pub struct FeeHistoryResponse {
     pub base_fee_per_blob_gas: Vec<String>,
     pub gas_used_ratio: Vec<f64>,
     pub blob_gas_used_ratio: Vec<f64>,
-    pub reward: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward: Option<Vec<Vec<String>>>,
 }
 
 // Implemented by reading:
@@ -79,7 +80,11 @@ impl RpcHandler for FeeHistoryRequest {
                 params.len()
             )));
         };
-        let block_count: u64 = parse_json_hex(&params[0]).map_err(RpcErr::BadParams)?;
+        let block_count: u64 = if let Ok(n) = serde_json::from_str::<u64>(params[0].get()) {
+            n
+        } else {
+            parse_json_hex(&params[0]).map_err(RpcErr::BadParams)?
+        };
         // NOTE: This check is offspec
         if block_count > MAX_BLOCK_COUNT {
             return Err(RpcErr::BadParams(
@@ -533,7 +538,11 @@ fn fee_history_response(
             .iter()
             .map(|entry| entry.blob_gas_used_ratio)
             .collect(),
-        reward,
+        reward: if reward_percentiles.is_empty() {
+            None
+        } else {
+            Some(reward)
+        },
     })
 }
 
@@ -695,10 +704,16 @@ impl FeeHistoryScan {
                 .collect(),
             gas_used_ratio,
             blob_gas_used_ratio,
-            reward: reward
-                .into_iter()
-                .map(|v| v.into_iter().map(u256_to_hex_str).collect())
-                .collect(),
+            reward: if reward_percentiles.is_empty() {
+                None
+            } else {
+                Some(
+                    reward
+                        .into_iter()
+                        .map(|v| v.into_iter().map(u256_to_hex_str).collect())
+                        .collect(),
+                )
+            },
         }))
     }
 }
@@ -882,16 +897,10 @@ mod tests {
                 .iter()
                 .all(|block| block.as_array().unwrap().len() == 2)
         );
-        let mut without_rewards = without_rewards;
-        assert_eq!(
-            without_rewards
-                .as_object_mut()
-                .unwrap()
-                .remove("reward")
-                .unwrap(),
-            serde_json::json!([])
-        );
-        assert_eq!(without_rewards, with_rewards);
+        assert!(without_rewards.get("reward").is_none());
+        let mut with_rewards_no_reward = with_rewards.clone();
+        with_rewards_no_reward.as_object_mut().unwrap().remove("reward");
+        assert_eq!(without_rewards, with_rewards_no_reward);
         assert_eq!(without_rewards["gasUsedRatio"].as_array().unwrap().len(), 5);
     }
 
@@ -1507,5 +1516,35 @@ mod tests {
         assert_eq!(tip(legacy_tx(15), 10, 3), 2.into());
         // Two fees whose sum does not fit in a u64.
         assert_eq!(tip(legacy_tx(u64::MAX), u64::MAX, u64::MAX), 0.into());
+    }
+
+    #[test]
+    fn fee_history_accepts_integer_or_hex_block_count_and_omits_reward() {
+        let int_params = Some(vec![
+            RawValue::from_string("5".to_owned()).unwrap(),
+            RawValue::from_string("\"latest\"".to_owned()).unwrap(),
+        ]);
+        let hex_params = Some(vec![
+            RawValue::from_string("\"0x5\"".to_owned()).unwrap(),
+            RawValue::from_string("\"latest\"".to_owned()).unwrap(),
+            RawValue::from_string("[]".to_owned()).unwrap(),
+        ]);
+        let int_req = FeeHistoryRequest::parse(&int_params).unwrap();
+        let hex_req = FeeHistoryRequest::parse(&hex_params).unwrap();
+        assert_eq!(int_req.block_count, 5);
+        assert_eq!(hex_req.block_count, 5);
+        assert!(int_req.reward_percentiles.is_empty());
+        assert!(hex_req.reward_percentiles.is_empty());
+
+        let resp = FeeHistoryResponse {
+            oldest_block: "0x1".to_owned(),
+            base_fee_per_gas: vec!["0x0".to_owned()],
+            base_fee_per_blob_gas: vec!["0x0".to_owned()],
+            gas_used_ratio: vec![0.0],
+            blob_gas_used_ratio: vec![0.0],
+            reward: None,
+        };
+        let val = serde_json::to_value(&resp).unwrap();
+        assert!(val.get("reward").is_none());
     }
 }

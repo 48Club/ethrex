@@ -3134,6 +3134,7 @@ mod tests {
                 std::time::Instant::now(),
                 PollableFilter {
                     last_block_number: 0,
+                    recent_blocks: std::collections::VecDeque::new(),
                     kind: FilterKind::Logs(filter),
                 },
             ),

@@ -481,6 +481,17 @@ pub trait CustomPrecompiles: Send + Sync {
         false
     }
 
+    /// Optional pre-block hook invoked once at the start of historical block replay / `debug_trace*`
+    /// (e.g. on BSC, applying `at_block_begin` system contract bytecode upgrades and populating
+    /// `db.bad_shared_storage_cache` on pre-HertzFix `NeedBadSharedStorage` blocks).
+    fn on_before_replay_block(
+        &self,
+        _db: &mut crate::db::gen_db::GeneralizedDatabase,
+        _block: &ethrex_common::types::Block,
+    ) -> Result<(), VMError> {
+        Ok(())
+    }
+
     /// Optional pre-transaction hook invoked during historical block replay / `debug_trace*`
     /// immediately before transaction `tx` (from `sender`) executes on `header` (e.g. on BSC,
     /// sweeping accumulated `SYSTEM_ADDRESS` user fees to `header.coinbase` before the first

@@ -9,7 +9,7 @@ use ethrex_common::{
 };
 use ethrex_storage::Store;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -107,6 +107,9 @@ pub enum FilterKind {
     },
 }
 
+/// Maximum number of recent polled blocks tracked per filter to detect Parlia 1-2 block reorgs.
+const MAX_FILTER_REORG_WINDOW: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct PollableFilter {
     /// Last block number from when this
@@ -115,6 +118,9 @@ pub struct PollableFilter {
     /// the log will be applied from this
     /// block number up to the latest one.
     pub last_block_number: BlockNumber,
+    /// Recent `(block_number, block_hash, emitted_logs)` ring buffer for detecting canonical
+    /// reorgs on `eth_getFilterChanges` (emitting `removed: true` logs and rewinding `from`).
+    pub recent_blocks: VecDeque<(BlockNumber, H256, Vec<Value>)>,
     pub kind: FilterKind,
 }
 
@@ -163,16 +169,26 @@ impl NewFilterRequest {
             .await?
             .ok_or(RpcErr::WrongParam("toBlock".to_string()))?;
 
-        if (from..=to).is_empty() {
+        // Only reject `from > to` when `toBlock` is a fixed historical block (not `latest`/`pending`).
+        let open_ended_to = matches!(
+            self.request_data.to_block,
+            BlockIdentifier::Tag(BlockTag::Latest | BlockTag::Pending)
+        );
+        if !open_ended_to && (from..=to).is_empty() {
             return Err(RpcErr::BadParams("Invalid block range".to_string()));
         }
         limits.check_filter(&self.request_data)?;
 
         let last_block_number = storage.get_latest_block_number()?;
+        let mut recent_blocks = VecDeque::new();
+        if let Ok(Some(h)) = storage.get_canonical_block_hash_sync(last_block_number) {
+            recent_blocks.push_back((last_block_number, h, Vec::new()));
+        }
         let id = insert_active_filter(
             &filters,
             PollableFilter {
                 last_block_number,
+                recent_blocks,
                 kind: FilterKind::Logs(self.request_data.clone()),
             },
             FILTER_DURATION,
@@ -213,10 +229,15 @@ impl NewBlockFilterRequest {
         // Anchor at the current head so the first poll reports only blocks that
         // arrive after registration, matching the log filters and other clients.
         let last_block_number = storage.get_latest_block_number()?;
+        let mut recent_blocks = VecDeque::new();
+        if let Ok(Some(h)) = storage.get_canonical_block_hash_sync(last_block_number) {
+            recent_blocks.push_back((last_block_number, h, Vec::new()));
+        }
         let id = insert_active_filter(
             &filters,
             PollableFilter {
                 last_block_number,
+                recent_blocks,
                 kind: FilterKind::Blocks,
             },
             FILTER_DURATION,
@@ -320,6 +341,7 @@ impl NewPendingTransactionFilterRequest {
             &filters,
             PollableFilter {
                 last_block_number,
+                recent_blocks: VecDeque::new(),
                 kind: FilterKind::PendingTransactions {
                     new_transactions: Arc::new(Mutex::new(new_transactions)),
                     full_txs: self.full_txs,
@@ -456,10 +478,18 @@ impl FilterChangesRequest {
                 return Ok(json!(drain_new_transactions(&new_transactions, full_txs)?));
             }
             // A block filter has no range to validate: it always reports whatever
-            // blocks arrived since the last poll.
+            // blocks arrived since the last poll (rewinding past any reorged tip in recent_blocks).
             if matches!(filter.kind, FilterKind::Blocks) {
-                let from = filter.last_block_number.saturating_add(1);
+                let mut from = filter.last_block_number.saturating_add(1);
+                while let Some(&(num, hash, _)) = filter.recent_blocks.back() {
+                    if storage.get_canonical_block_hash_sync(num).ok().flatten() == Some(hash) {
+                        break;
+                    }
+                    filter.recent_blocks.pop_back();
+                    from = from.min(num);
+                }
                 filter.last_block_number = latest_block_num;
+                let mut recent_to_push = Vec::new();
                 drop(active_filters_guard);
                 let mut hashes = Vec::new();
                 for number in from..=latest_block_num {
@@ -467,6 +497,23 @@ impl FilterChangesRequest {
                     // from under us mid-scan; skip rather than fail the poll.
                     if let Some(hash) = storage.get_canonical_block_hash(number).await? {
                         hashes.push(format!("{hash:#x}"));
+                        recent_to_push.push((number, hash));
+                    }
+                }
+                if !recent_to_push.is_empty() {
+                    let mut guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+                        error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+                        **poisoned_guard.get_mut() = HashMap::new();
+                        filters.clear_poison();
+                        poisoned_guard.into_inner()
+                    });
+                    if let Some((_, filter)) = guard.get_mut(&self.id) {
+                        for (n, h) in recent_to_push {
+                            if filter.recent_blocks.len() >= MAX_FILTER_REORG_WINDOW {
+                                filter.recent_blocks.pop_front();
+                            }
+                            filter.recent_blocks.push_back((n, h, Vec::new()));
+                        }
                     }
                 }
                 return serde_json::to_value(hashes).map_err(|error| {
@@ -477,13 +524,24 @@ impl FilterChangesRequest {
             let FilterKind::Logs(filter_data) = &filter.kind else {
                 unreachable!("block and pending transaction filters are handled above")
             };
-            // A poll reports the blocks added since the previous poll (on the first one,
-            // since the filter was created), from the filter's `fromBlock` when that is a
-            // number past them, up to its `toBlock` when that is a number. A filter whose
-            // `toBlock` is a tag other than `latest`, or a number already reported, has
-            // nothing left to report. A `blockHash` is ignored here, as geth does: a poll
-            // is a moving range by definition.
+            // Detect reorgs in `recent_blocks`, collecting removed logs with `removed: true`
+            // and rewinding `from` to the earliest orphaned height.
             let mut from = filter.last_block_number.saturating_add(1);
+            let mut removed_logs: Vec<Value> = Vec::new();
+            while let Some(&(num, hash, _)) = filter.recent_blocks.back() {
+                if storage.get_canonical_block_hash_sync(num).ok().flatten() == Some(hash) {
+                    break;
+                }
+                if let Some((orphaned_num, _, old_logs)) = filter.recent_blocks.pop_back() {
+                    from = from.min(orphaned_num);
+                    for mut log_val in old_logs {
+                        if let Some(obj) = log_val.as_object_mut() {
+                            obj.insert("removed".to_string(), Value::Bool(true));
+                        }
+                        removed_logs.push(log_val);
+                    }
+                }
+            }
             if let BlockIdentifier::Number(from_block) = filter_data.from_block {
                 from = from.max(from_block);
             }
@@ -492,12 +550,22 @@ impl FilterChangesRequest {
                 BlockIdentifier::Number(block_num) if block_num >= from => {
                     block_num.min(latest_block_num)
                 }
-                _ => return Ok(json!([])),
+                _ => {
+                    return if removed_logs.is_empty() {
+                        Ok(json!([]))
+                    } else {
+                        Ok(Value::Array(removed_logs))
+                    };
+                }
             };
             if from > to {
                 // No block was added since the last poll, or the chain has not reached
                 // the filter's `fromBlock` yet.
-                return Ok(json!([]));
+                return if removed_logs.is_empty() {
+                    Ok(json!([]))
+                } else {
+                    Ok(Value::Array(removed_logs))
+                };
             }
             let filter_data = filter_data.clone();
             // Drop the lock early to process this filter's query
@@ -506,7 +574,32 @@ impl FilterChangesRequest {
             // A range that does not fit the log query limits is reported in parts, one per
             // poll, so the poll may cover fewer blocks than `from..=to`.
             let (logs, last_reported) =
-                fetch_logs_for_poll(&filter_data, from, to, storage, limits).await?;
+                fetch_logs_for_poll(&filter_data, from, to, storage.clone(), limits).await?;
+            let mut log_values = Vec::with_capacity(logs.len());
+            let mut logs_by_block: HashMap<BlockNumber, Vec<Value>> = HashMap::new();
+            for log in &logs {
+                let val = serde_json::to_value(log).map_err(|error| {
+                    tracing::error!("Log filtering request failed with: {error}");
+                    RpcErr::Internal("Failed to filter logs".to_string())
+                })?;
+                if let Some(num_hex) = val.get("blockNumber").and_then(|v| v.as_str())
+                    && let Some(digits) = num_hex.strip_prefix("0x")
+                    && let Ok(num) = u64::from_str_radix(digits, 16)
+                {
+                    logs_by_block.entry(num).or_default().push(val.clone());
+                }
+                log_values.push(val);
+            }
+            let mut new_recent: Vec<(BlockNumber, H256, Vec<Value>)> = Vec::new();
+            let window_start = last_reported
+                .saturating_sub((MAX_FILTER_REORG_WINDOW as u64).saturating_sub(1))
+                .max(from);
+            for number in window_start..=last_reported {
+                if let Ok(Some(hash)) = storage.get_canonical_block_hash_sync(number) {
+                    let block_logs = logs_by_block.remove(&number).unwrap_or_default();
+                    new_recent.push((number, hash, block_logs));
+                }
+            }
             // Move the poll position only once the logs are in hand, so a poll that fails,
             // or whose client goes away mid-scan, leaves its blocks for the next poll. Two
             // polls of the same filter running at once can both report them.
@@ -518,16 +611,22 @@ impl FilterChangesRequest {
             });
             if let Some((_, filter)) = active_filters_guard.get_mut(&self.id) {
                 filter.last_block_number = filter.last_block_number.max(last_reported);
+                for entry in new_recent {
+                    if filter.recent_blocks.len() >= MAX_FILTER_REORG_WINDOW {
+                        filter.recent_blocks.pop_front();
+                    }
+                    filter.recent_blocks.push_back(entry);
+                }
             }
             drop(active_filters_guard);
-            serde_json::to_value(logs).map_err(|error| {
-                tracing::error!("Log filtering request failed with: {error}");
-                RpcErr::Internal("Failed to filter logs".to_string())
-            })
+            if removed_logs.is_empty() {
+                Ok(Value::Array(log_values))
+            } else {
+                removed_logs.extend(log_values);
+                Ok(Value::Array(removed_logs))
+            }
         } else {
-            Err(RpcErr::ServerError(
-                "No matching filter for given id".to_string(),
-            ))
+            Err(RpcErr::ServerError("filter not found".to_string()))
         }
     }
     pub async fn stateful_call(
@@ -576,9 +675,7 @@ impl FilterLogsRequest {
                     },
                 )) => filter_data.clone(),
                 _ => {
-                    return Err(RpcErr::BadParams(
-                        "No matching filter for given id".to_string(),
-                    ));
+                    return Err(RpcErr::ServerError("filter not found".to_string()));
                 }
             }
         };
@@ -603,7 +700,7 @@ impl FilterLogsRequest {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -771,7 +868,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
     async fn filter_request_smoke_test_from_block_missing() {
         let raw_json = json!(
         {
@@ -841,6 +937,7 @@ mod tests {
                 Instant::now(),
                 PollableFilter {
                     last_block_number: 0,
+                    recent_blocks: VecDeque::new(),
                     kind: crate::eth::filter::FilterKind::Logs(LogsFilter {
                         from_block: BlockIdentifier::Number(1),
                         to_block: BlockIdentifier::Number(2),
@@ -1402,7 +1499,7 @@ mod tests {
                 map_http_requests(&rpc_call("eth_getFilterLogs", json!([id])), context.clone())
                     .await;
             assert!(
-                matches!(result, Err(crate::utils::RpcErr::BadParams(_))),
+                matches!(result, Err(crate::utils::RpcErr::ServerError(ref msg)) if msg == "filter not found"),
                 "{id} gave {result:?}"
             );
         }
@@ -1452,6 +1549,7 @@ mod tests {
                         now,
                         PollableFilter {
                             last_block_number: 0,
+                            recent_blocks: VecDeque::new(),
                             kind: FilterKind::Blocks,
                         },
                     ),
@@ -1496,5 +1594,100 @@ mod tests {
             !guard.contains_key(&0),
             "expired entry 0 must have been pruned"
         );
+    }
+
+    #[tokio::test]
+    async fn filter_changes_emit_removed_logs_on_reorg() {
+        use ethrex_common::{
+            H160,
+            types::{
+                Block, BlockBody, BlockHeader, LegacyTransaction, Log, Receipt, Transaction,
+                TxType, bloom_from_logs,
+            },
+        };
+        use ethrex_crypto::NativeCrypto;
+
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        storage.update_earliest_block_number(0).await.unwrap();
+        add_head_block(&storage, 0, 1).await;
+        let gen_hash = storage.get_canonical_block_hash(0).await.unwrap().unwrap();
+        let addr = H160::from_low_u64_be(0xaa);
+
+        let context = default_context_with_storage(storage.clone()).await;
+        let id = map_http_requests(
+            &rpc_call("eth_newFilter", json!([{"address": format!("{addr:#x}")}])),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+        let storage_ref = &storage;
+        let make_block = |ts: u64, log_byte: u8| async move {
+            let logs = vec![Log {
+                address: addr,
+                topics: vec![],
+                data: vec![log_byte].into(),
+            }];
+            let header = BlockHeader {
+                parent_hash: gen_hash,
+                number: 1,
+                timestamp: ts,
+                logs_bloom: bloom_from_logs(&logs, &NativeCrypto),
+                ..Default::default()
+            };
+            let hash = header.hash();
+            let block = Block::new(
+                header,
+                BlockBody {
+                    transactions: vec![Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce: u64::from(log_byte),
+                        ..Default::default()
+                    })],
+                    ommers: Default::default(),
+                    withdrawals: Default::default(),
+                },
+            );
+            storage_ref.add_block(block).await.unwrap();
+            let receipt = Receipt::new(TxType::Legacy, true, 21_000, logs);
+            storage_ref.add_receipts(hash, vec![receipt]).await.unwrap();
+            hash
+        };
+
+        let hash_a = make_block(100, 0x0a).await;
+        storage
+            .forkchoice_update(vec![(1, hash_a)], 1, hash_a, None, None)
+            .await
+            .unwrap();
+
+        let first = map_http_requests(
+            &rpc_call("eth_getFilterChanges", json!([id])),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        let first_arr = first.as_array().unwrap();
+        assert_eq!(first_arr.len(), 1);
+        assert_eq!(first_arr[0]["data"], "0x0a");
+        assert_eq!(first_arr[0]["removed"], false);
+
+        // Reorg block 1 to fork B
+        let hash_b = make_block(101, 0x0b).await;
+        storage
+            .forkchoice_update(vec![(1, hash_b)], 1, hash_b, None, None)
+            .await
+            .unwrap();
+
+        let changes = map_http_requests(
+            &rpc_call("eth_getFilterChanges", json!([id])),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        let arr = changes.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "expected removed old log + new fork log: {changes}");
+        assert_eq!(arr[0]["data"], "0x0a");
+        assert_eq!(arr[0]["removed"], true);
+        assert_eq!(arr[1]["data"], "0x0b");
+        assert_eq!(arr[1]["removed"], false);
     }
 }

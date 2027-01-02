@@ -4588,7 +4588,10 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut struct_serializer = serializer.serialize_struct("LegacyTransaction", 11)?;
+            let chain_id = derive_legacy_chain_id(self.v);
+            let field_count = if chain_id.is_some() { 11 } else { 10 };
+            let mut struct_serializer =
+                serializer.serialize_struct("LegacyTransaction", field_count)?;
             struct_serializer.serialize_field("type", &TxType::Legacy)?;
             struct_serializer.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
             struct_serializer.serialize_field("to", &self.to)?;
@@ -4596,10 +4599,9 @@ mod serde_impl {
             struct_serializer.serialize_field("value", &self.value)?;
             struct_serializer.serialize_field("input", &format!("0x{:x}", self.data))?;
             struct_serializer.serialize_field("gasPrice", &format!("{:#x}", self.gas_price))?;
-            struct_serializer.serialize_field(
-                "chainId",
-                &format!("{:#x}", derive_legacy_chain_id(self.v).unwrap_or_default()),
-            )?;
+            if let Some(cid) = chain_id {
+                struct_serializer.serialize_field("chainId", &format!("{cid:#x}"))?;
+            }
             struct_serializer.serialize_field("v", &self.v)?;
             struct_serializer.serialize_field("r", &self.r)?;
             struct_serializer.serialize_field("s", &self.s)?;
@@ -5291,41 +5293,49 @@ mod serde_impl {
     where
         D: Deserializer<'de>,
     {
-        let str = String::deserialize(deserializer)?;
-        let tx_num = u8::from_str_radix(str.trim_start_matches("0x"), 16)
-            .map_err(|_| D::Error::custom(format!("Failed to deserialize hex value {str}")))?;
+        let s = String::deserialize(deserializer)?;
+        let digits = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .ok_or_else(|| D::Error::custom(format!("Failed to deserialize hex value {s}")))?;
+        let tx_num = u8::from_str_radix(digits, 16)
+            .map_err(|_| D::Error::custom(format!("Failed to deserialize hex value {s}")))?;
         Ok(TxType::from_u8(tx_num).unwrap_or_default())
     }
 
-    /// Custom deserialization function to parse either `data` or `input` fields, or both as long as they have the same value
+    /// Custom deserialization function to parse either `data` or `input` fields, or both as long as they decode to the same bytes
     pub fn deserialize_input<'de, D>(deserializer: D) -> Result<Bytes, D::Error>
     where
         D: Deserializer<'de>,
     {
-        // The input field can be named either input or data
-        // In case we have both fields both should be named the same
+        fn decode_hex_bytes<E: serde::de::Error>(val: &Value) -> Result<Bytes, E> {
+            let s = String::deserialize(val).map_err(E::custom)?;
+            let hex_str = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .ok_or_else(|| E::custom(format!("hex string missing 0x prefix: {s}")))?;
+            let bytes = hex::decode(hex_str).map_err(|e| E::custom(e.to_string()))?;
+            Ok(Bytes::from(bytes))
+        }
+
         let variables = HashMap::<String, Value>::deserialize(deserializer)?;
-        let data = variables.get("data");
-        let input = variables.get("input");
-        let value = match (data, input) {
-            // This replaces `default` attribute for this custom implementation
-            (None, None) => return Ok(Bytes::new()),
-            (None, Some(val)) => val,
-            (Some(val), None) => val,
+        let data = variables.get("data").filter(|v| !v.is_null());
+        let input = variables.get("input").filter(|v| !v.is_null());
+        match (data, input) {
+            (None, None) => Ok(Bytes::new()),
+            (None, Some(val)) | (Some(val), None) => decode_hex_bytes(val),
             (Some(val_a), Some(val_b)) => {
-                if val_a == val_b {
-                    val_a
+                let bytes_a = decode_hex_bytes(val_a)?;
+                let bytes_b = decode_hex_bytes(val_b)?;
+                if bytes_a == bytes_b {
+                    Ok(bytes_a)
                 } else {
-                    return Err(D::Error::custom(
+                    Err(D::Error::custom(
                         "Transaction has both `data` and `input` fields with different values",
-                    ));
+                    ))
                 }
             }
-        };
-        let value = String::deserialize(value).map_err(D::Error::custom)?;
-        let bytes = hex::decode(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(Bytes::from(bytes))
+        }
     }
 
     impl From<EIP1559Transaction> for GenericTransaction {
@@ -8081,5 +8091,46 @@ mod tests {
         let h2 = tx.verified_hash(&NativeCrypto);
         assert_ne!(h2, h1);
         assert_eq!(h2, tx.compute_verified_hash(&NativeCrypto));
+    }
+
+    #[test]
+    fn legacy_tx_serialize_omits_chain_id_when_unprotected() {
+        let unprotected = LegacyTransaction {
+            v: U256::from(27u64),
+            ..Default::default()
+        };
+        let unprotected_json = serde_json::to_value(&unprotected).unwrap();
+        assert!(
+            unprotected_json.get("chainId").is_none(),
+            "unprotected legacy tx must omit chainId: {unprotected_json}"
+        );
+
+        let protected = LegacyTransaction {
+            v: U256::from(147u64), // chain_id = 56
+            ..Default::default()
+        };
+        let protected_json = serde_json::to_value(&protected).unwrap();
+        assert_eq!(protected_json["chainId"], serde_json::json!("0x38"));
+    }
+
+    #[test]
+    fn generic_tx_deserialize_null_input_and_hex_prefix_rules() {
+        let null_input: GenericTransaction =
+            serde_json::from_value(serde_json::json!({"input": null, "data": "0x1234"})).unwrap();
+        assert_eq!(null_input.input.as_ref(), &[0x12, 0x34]);
+
+        let same_bytes: GenericTransaction =
+            serde_json::from_value(serde_json::json!({"input": "0x01", "data": "0X01"})).unwrap();
+        assert_eq!(same_bytes.input.as_ref(), &[0x01]);
+
+        assert!(
+            serde_json::from_value::<GenericTransaction>(serde_json::json!({"type": "2"})).is_err(),
+            "type without 0x prefix must fail"
+        );
+        assert!(
+            serde_json::from_value::<GenericTransaction>(serde_json::json!({"input": "1234"}))
+                .is_err(),
+            "input without 0x prefix must fail"
+        );
     }
 }

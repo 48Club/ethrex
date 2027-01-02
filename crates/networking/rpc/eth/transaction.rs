@@ -13,7 +13,7 @@ use crate::{
         receipt::RpcReceipt,
         transaction::{RpcTransaction, SendRawTransactionRequest},
     },
-    utils::RpcErr,
+    utils::{RpcErr, parse_json_hex},
 };
 use ethrex_blockchain::{
     Blockchain,
@@ -122,6 +122,32 @@ pub struct AccessListResult {
     gas_used: u64,
 }
 
+fn parse_call_tx_object(raw: &RawValue) -> Result<GenericTransaction, RpcErr> {
+    let val: Value = serde_json::from_str(raw.get())?;
+    if let Some(obj) = val.as_object() {
+        let has_gas_price = obj.get("gasPrice").is_some_and(|v| !v.is_null());
+        let has_max_fee = obj.get("maxFeePerGas").is_some_and(|v| !v.is_null());
+        let has_tip = obj.get("maxPriorityFeePerGas").is_some_and(|v| !v.is_null());
+        if has_gas_price && (has_max_fee || has_tip) {
+            return Err(RpcErr::InvalidParams(
+                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".to_owned(),
+            ));
+        }
+    }
+    serde_json::from_str(raw.get()).map_err(Into::into)
+}
+
+fn validate_call_chain_id(tx: &GenericTransaction, expected_chain_id: u64) -> Result<(), RpcErr> {
+    if let Some(cid) = tx.chain_id
+        && cid != expected_chain_id
+    {
+        return Err(RpcErr::InvalidParams(format!(
+            "invalid chain id: got {cid}, want {expected_chain_id}"
+        )));
+    }
+    Ok(())
+}
+
 impl RpcHandler for CallRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<CallRequest, RpcErr> {
         let params = params
@@ -150,7 +176,7 @@ impl RpcHandler for CallRequest {
             _ => None,
         };
         Ok(CallRequest {
-            transaction: serde_json::from_str(params[0].get())?,
+            transaction: parse_call_tx_object(&params[0])?,
             block,
             state_overrides,
             block_overrides,
@@ -230,12 +256,16 @@ impl CallRequest {
                 &chain_config,
                 env_header,
             )?;
-            // Bounded by the node's RPC gas cap, whatever the request asks for.
-            transaction.gas = Some(simulation_gas_limit(
+            // Bounded by the node's RPC gas cap, whatever the request asks for. On read-only
+            // `eth_call` (matching `go-bsc` `CallDefaults` + `SkipTransactionChecks`), omitted
+            // gas defaults to `--rpc.gascap` (or the block gas limit), NOT Osaka's 2^24 cap.
+            validate_call_chain_id(&transaction, chain_config.chain_id)?;
+            transaction.gas = Some(simulation_gas_limit_with_cap(
                 transaction.gas,
                 env_header,
                 chain_config.fork_at(env_header.number, env_header.timestamp),
                 rpc_gas_cap,
+                false,
             ));
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
             // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
@@ -351,11 +381,12 @@ impl RpcHandler for GetTransactionByBlockNumberAndIndexRequest {
                 params.len()
             )));
         };
-        let index_as_string: String = serde_json::from_str(params[1].get())?;
         Ok(GetTransactionByBlockNumberAndIndexRequest {
             block: BlockIdentifier::parse_param(&params[0], 0)?,
-            transaction_index: usize::from_str_radix(index_as_string.trim_start_matches("0x"), 16)
-                .map_err(|error| RpcErr::BadParams(error.to_string()))?,
+            transaction_index: usize::try_from(
+                parse_json_hex(&params[1]).map_err(RpcErr::BadParams)?,
+            )
+            .map_err(|error| RpcErr::BadParams(error.to_string()))?,
         })
     }
 
@@ -524,11 +555,12 @@ impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
                 params.len()
             )));
         };
-        let index_as_string: String = serde_json::from_str(params[1].get())?;
         Ok(GetTransactionByBlockHashAndIndexRequest {
             block: serde_json::from_str(params[0].get())?,
-            transaction_index: usize::from_str_radix(index_as_string.trim_start_matches("0x"), 16)
-                .map_err(|error| RpcErr::BadParams(error.to_string()))?,
+            transaction_index: usize::try_from(
+                parse_json_hex(&params[1]).map_err(RpcErr::BadParams)?,
+            )
+            .map_err(|error| RpcErr::BadParams(error.to_string()))?,
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
@@ -882,7 +914,7 @@ impl RpcHandler for CreateAccessListRequest {
             _ => None,
         };
         Ok(CreateAccessListRequest {
-            transaction: serde_json::from_str(params[0].get())?,
+            transaction: parse_call_tx_object(&params[0])?,
             block,
             state_overrides,
         })
@@ -933,14 +965,15 @@ impl TypedRpcHandler for CreateAccessListRequest {
                 .then_some(&cancel_fn as &(dyn Fn() -> bool + Sync));
             let state_overrides =
                 convert_state_overrides(state_overrides_req, &blockchain, &chain_config, &header)?;
-            // Bounded by the node's RPC gas cap, whatever the request asks for. The EIP-8037
-            // execution cap stays in force (unlike `eth_call`): the reported gas must hold
-            // for the transaction the access list is built for.
-            transaction.gas = Some(simulation_gas_limit(
+            // Bounded by the node's RPC gas cap, whatever the request asks for. On read-only
+            // `eth_createAccessList`, omitted gas defaults to `--rpc.gascap` (or block gas limit).
+            validate_call_chain_id(&transaction, chain_config.chain_id)?;
+            transaction.gas = Some(simulation_gas_limit_with_cap(
                 transaction.gas,
                 &header,
                 chain_config.fork_at(header.number, header.timestamp),
                 rpc_gas_cap,
+                false,
             ));
             // Build the Evm with optional override wrapper. createAccessList does not
             // accept a Block Override Set, so the header is always the real one.
@@ -999,11 +1032,12 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
                 params.len()
             )));
         };
-        let index_as_string: String = serde_json::from_str(params[1].get())?;
         Ok(GetRawTransactionByBlockAndIndex {
             block: BlockIdentifierOrHash::parse_param(&params[0], 0)?,
-            transaction_index: usize::from_str_radix(index_as_string.trim_start_matches("0x"), 16)
-                .map_err(|error| RpcErr::BadParams(error.to_string()))?,
+            transaction_index: usize::try_from(
+                parse_json_hex(&params[1]).map_err(RpcErr::BadParams)?,
+            )
+            .map_err(|error| RpcErr::BadParams(error.to_string()))?,
         })
     }
 
@@ -1160,7 +1194,7 @@ impl RpcHandler for EstimateGasRequest {
             _ => None,
         };
         Ok(EstimateGasRequest {
-            transaction: serde_json::from_str(params[0].get())?,
+            transaction: parse_call_tx_object(&params[0])?,
             block,
             state_overrides,
             block_overrides,
@@ -1323,6 +1357,11 @@ impl GasEstimate {
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         };
         let mut transaction = transaction;
+        validate_call_chain_id(&transaction, chain_config.chain_id)?;
+        if transaction.gas.is_some_and(|g| g < TRANSACTION_GAS) {
+            // Matches `go-bsc` `gasestimator`: ignore `gas < 21000` (e.g. `"gas": "0x0"`).
+            transaction.gas = None;
+        }
         if transaction.nonce.is_none() {
             transaction.nonce = account(transaction.from)?.map(|state| state.nonce);
         }
@@ -1512,9 +1551,13 @@ fn recap_with_balance(
         &transaction.blob_versioned_hashes,
         transaction.max_fee_per_blob_gas,
     );
-    let available = account_balance
-        .saturating_sub(transaction.value)
-        .saturating_sub(blob_cost);
+    let required_value = transaction.value.saturating_add(blob_cost);
+    if account_balance < required_value {
+        return Err(RpcErr::ServerError(
+            "insufficient funds for transfer".to_string(),
+        ));
+    }
+    let available = account_balance - required_value;
     let account_gas = available / fee_cap;
     // If account_gas exceeds u64, the account can afford any gas limit.
     let account_gas = u64::try_from(account_gas).unwrap_or(highest_gas_limit);
@@ -1540,10 +1583,24 @@ pub(crate) fn simulation_gas_limit(
     fork: Fork,
     rpc_gas_cap: u64,
 ) -> u64 {
-    cap_simulation_gas(
-        requested.unwrap_or(get_max_allowed_gas_limit(header.gas_limit, fork)),
-        rpc_gas_cap,
-    )
+    simulation_gas_limit_with_cap(requested, header, fork, rpc_gas_cap, true)
+}
+
+pub(crate) fn simulation_gas_limit_with_cap(
+    requested: Option<u64>,
+    header: &BlockHeader,
+    fork: Fork,
+    rpc_gas_cap: u64,
+    enforce_tx_gas_cap: bool,
+) -> u64 {
+    let default_gas = if enforce_tx_gas_cap {
+        get_max_allowed_gas_limit(header.gas_limit, fork)
+    } else if rpc_gas_cap > 0 {
+        rpc_gas_cap
+    } else {
+        header.gas_limit
+    };
+    cap_simulation_gas(requested.unwrap_or(default_gas), rpc_gas_cap)
 }
 
 /// Simulates `transaction` against the state of `real_header`.
@@ -1994,16 +2051,24 @@ mod estimate_gas_fee_cap_tests {
     /// sender cannot afford, which is this PR's bug in a second guise.
     #[tokio::test]
     async fn estimate_gas_recaps_by_the_max_fee_when_both_fees_are_set() {
-        let result = run_estimate_gas(json!({
-            "from": SENDER,
-            "to": SENDER,
-            "value": "0x1",
-            "input": CALLDATA,
-            "gasPrice": "0x77359400",      // 2 gwei
-            "maxFeePerGas": "0xb2d05e00",  // 3 gwei
+        let storage = setup_store_with_poor_sender().await;
+        let context = default_context_with_storage(storage).await;
+        let request: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_estimateGas",
+            "params": [{
+                "from": SENDER,
+                "to": SENDER,
+                "value": "0x1",
+                "input": CALLDATA,
+                "gasPrice": "0x77359400",      // 2 gwei
+                "maxFeePerGas": "0xb2d05e00",  // 3 gwei
+            }, "latest"],
         }))
-        .await;
-        assert_eq!(result, Value::String(WITH_CALLDATA.to_string()));
+        .unwrap();
+        let err = map_http_requests(&request, context.clone()).await.unwrap_err();
+        assert!(matches!(err, crate::utils::RpcErr::InvalidParams(_)));
     }
 
     /// The legacy path keeps recapping by `gasPrice`, which is the only fee such a
@@ -2559,5 +2624,27 @@ mod non_canonical_tx_by_block_hash_tests {
         .await
         .unwrap();
         assert_eq!(got_count, Some("0x2".to_string()));
+    }
+
+    #[test]
+    fn simulation_gas_limit_lifts_osaka_cap_and_validates_chain_id() {
+        let header = BlockHeader {
+            gas_limit: 140_000_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            simulation_gas_limit_with_cap(None, &header, Fork::Osaka, 50_000_000, false),
+            50_000_000
+        );
+        assert_eq!(
+            simulation_gas_limit_with_cap(None, &header, Fork::Osaka, 0, false),
+            140_000_000
+        );
+        let tx_bad = GenericTransaction {
+            chain_id: Some(1),
+            ..Default::default()
+        };
+        assert!(validate_call_chain_id(&tx_bad, 56).is_err());
+        assert!(validate_call_chain_id(&tx_bad, 1).is_ok());
     }
 }

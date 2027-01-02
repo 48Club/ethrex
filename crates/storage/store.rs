@@ -21418,6 +21418,9 @@ impl Store {
     pub fn flatkeyvalue_fully_generated(&self) -> Result<bool, StoreError> {
         let tx = self.backend.begin_read()?;
         let marker = tx.get(MISC_VALUES, "last_written".as_bytes())?;
+        if is_flatkeyvalue_disabled() && marker.is_none() {
+            return Ok(true);
+        }
         Ok(Self::flatkeyvalue_generation_complete(marker.as_deref()))
     }
 
@@ -50537,5 +50540,24 @@ mod durable_head_tests {
         );
         assert_eq!(scan.partial_or_mismatched_contracts, vec![partial_acct]);
         assert_eq!(scan.missing_code_hashes, vec![missing_code_hash]);
+    }
+
+    #[test]
+    fn flatkeyvalue_fully_generated_true_when_disabled_without_marker() {
+        struct ResetGuard(bool);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_flatkeyvalue_disabled(self.0);
+            }
+        }
+        let prev = is_flatkeyvalue_disabled();
+        let _guard = ResetGuard(prev);
+        set_flatkeyvalue_disabled(true);
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        assert!(
+            store.flatkeyvalue_fully_generated().unwrap(),
+            "disabled flatkeyvalue without marker must report fully generated"
+        );
     }
 }

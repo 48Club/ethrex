@@ -187,26 +187,25 @@ impl From<RpcErr> for RpcErrorMetadata {
                 message: format!("Internal Error: {context}"),
             },
             RpcErr::Vm(context) => RpcErrorMetadata {
-                code: -32015,
+                code: -32000,
                 data: None,
                 message: format!("Vm execution error: {context}"),
             },
-            RpcErr::Revert { data } => RpcErrorMetadata {
-                // This code (3) was hand-picked to match hive tests.
-                // Could not find proper documentation about it.
-                code: 3,
-                data: Some(data.clone()),
-                message: format!(
-                    "execution reverted: {}",
-                    get_message_from_revert_data(&data).unwrap_or_else(|err| format!(
-                        "tried to decode error from abi but failed: {err}"
-                    ))
-                ),
-            },
+            RpcErr::Revert { data } => {
+                let reason = get_message_from_revert_data(&data).unwrap_or_default();
+                let message = if reason.is_empty() {
+                    "execution reverted".to_owned()
+                } else {
+                    format!("execution reverted: {reason}")
+                };
+                RpcErrorMetadata {
+                    code: 3,
+                    data: Some(data),
+                    message,
+                }
+            }
             RpcErr::Halt { reason, gas_used } => RpcErrorMetadata {
-                // Just copy the `Revert` error code.
-                // Haven't found an example of this one yet.
-                code: 3,
+                code: -32000,
                 data: None,
                 message: format!("execution halted: reason={reason}, gas_used={gas_used}"),
             },
@@ -702,51 +701,84 @@ impl From<EvmError> for RpcErr {
 }
 
 pub fn get_message_from_revert_data(data: &str) -> Result<String, EthClientError> {
-    if data == "0x" {
-        Ok("Execution reverted without a reason string.".to_owned())
-    // 4 byte function signature 0xXXXXXXXX
-    } else if data.len() == 10 {
-        Ok(data.to_owned())
-    } else {
-        let abi_decoded_error_data =
-            hex::decode(data.strip_prefix("0x").ok_or(EthClientError::Custom(
+    let hex_str = data
+        .strip_prefix("0x")
+        .or_else(|| data.strip_prefix("0X"))
+        .ok_or_else(|| {
+            EthClientError::Custom(
                 "Failed to strip_prefix when getting message from revert data".to_owned(),
-            ))?)
-            .map_err(|_| {
-                EthClientError::Custom(
-                    "Failed to hex::decode when getting message from revert data".to_owned(),
-                )
-            })?;
-        let string_length = U256::from_big_endian(abi_decoded_error_data.get(36..68).ok_or(
-            EthClientError::Custom(
-                "Failed to slice index abi_decoded_error_data when getting message from revert data".to_owned(),
-            ),
-        )?);
-        let string_len = usize::try_from(string_length).map_err(|_| {
-            EthClientError::Custom(
-                "Failed to convert string_length to usize when getting message from revert data"
-                    .to_owned(),
             )
         })?;
-        let string_data = abi_decoded_error_data
-            .get(68..68 + string_len)
-            .ok_or(EthClientError::Custom(
-            "Failed to slice index abi_decoded_error_data when getting message from revert data"
-                .to_owned(),
-        ))?;
-        String::from_utf8(string_data.to_vec()).map_err(|_| {
-            EthClientError::Custom(
-                "Failed to String::from_utf8 when getting message from revert data".to_owned(),
-            )
-        })
+    if hex_str.is_empty() {
+        return Ok(String::new());
+    }
+    let bytes = hex::decode(hex_str).map_err(|_| {
+        EthClientError::Custom(
+            "Failed to hex::decode when getting message from revert data".to_owned(),
+        )
+    })?;
+    if bytes.len() < 4 {
+        return Ok(String::new());
+    }
+    match &bytes[..4] {
+        // Error(string): selector 0x08c379a0
+        [0x08, 0xc3, 0x79, 0xa0] => {
+            let Some(offset_bytes) = bytes.get(4..36) else {
+                return Ok(String::new());
+            };
+            if U256::from_big_endian(offset_bytes) != U256::from(32u64) {
+                return Ok(String::new());
+            }
+            let Some(len_bytes) = bytes.get(36..68) else {
+                return Ok(String::new());
+            };
+            let Ok(string_len) = usize::try_from(U256::from_big_endian(len_bytes)) else {
+                return Ok(String::new());
+            };
+            let Some(end) = 68usize.checked_add(string_len) else {
+                return Ok(String::new());
+            };
+            let Some(string_data) = bytes.get(68..end) else {
+                return Ok(String::new());
+            };
+            Ok(String::from_utf8(string_data.to_vec()).unwrap_or_default())
+        }
+        // Panic(uint256): selector 0x4e487b71 (matches go-bsc accounts/abi/abi.go)
+        [0x4e, 0x48, 0x7b, 0x71] => {
+            let Some(code_bytes) = bytes.get(4..36) else {
+                return Ok(String::new());
+            };
+            let code = U256::from_big_endian(code_bytes);
+            let reason = match u64::try_from(code) {
+                Ok(0x00) => "generic compiler panic",
+                Ok(0x01) => "assertion failed",
+                Ok(0x11) => "arithmetic underflow or overflow",
+                Ok(0x12) => "division or modulo by zero",
+                Ok(0x21) => "enum conversion out of bounds",
+                Ok(0x22) => "incorrectly encoded storage byte array",
+                Ok(0x31) => "out-of-bounds array pop",
+                Ok(0x32) => "out-of-bounds access of an array",
+                Ok(0x41) => "out of memory",
+                Ok(0x51) => "zero-initialized variable of internal function type",
+                _ => return Ok(format!("panic code {code:#x}")),
+            };
+            Ok(reason.to_owned())
+        }
+        _ => Ok(String::new()),
     }
 }
 
 pub fn parse_json_hex(hex: &RawValue) -> Result<u64, String> {
     if let Ok(maybe_hex) = serde_json::from_str::<String>(hex.get()) {
-        let trimmed = maybe_hex.trim_start_matches("0x");
-        let maybe_parsed = u64::from_str_radix(trimmed, 16);
-        maybe_parsed.map_err(|_| format!("Could not parse given hex {maybe_hex}"))
+        let digits = maybe_hex
+            .strip_prefix("0x")
+            .or_else(|| maybe_hex.strip_prefix("0X"))
+            .ok_or_else(|| format!("Could not parse given hex {maybe_hex}"))?;
+        if digits.is_empty() || digits.starts_with('+') {
+            return Err(format!("Could not parse given hex {maybe_hex}"));
+        }
+        u64::from_str_radix(digits, 16)
+            .map_err(|_| format!("Could not parse given hex {maybe_hex}"))
     } else {
         Err(format!("Could not parse given hex {hex}"))
     }
@@ -863,5 +895,48 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&RpcRequest::new("m", None)).unwrap())
                 .unwrap();
         assert!(round_trip.params.is_none());
+    }
+
+    #[test]
+    fn revert_message_and_vm_error_codes_match_go_bsc() {
+        // Error(string) "nope"
+        let mut error_data = hex::decode("08c379a0").unwrap();
+        error_data.extend_from_slice(&U256::from(32u64).to_big_endian());
+        error_data.extend_from_slice(&U256::from(4u64).to_big_endian());
+        let mut word = [0u8; 32];
+        word[..4].copy_from_slice(b"nope");
+        error_data.extend_from_slice(&word);
+        assert_eq!(
+            get_message_from_revert_data(&format!("0x{}", hex::encode(&error_data))).unwrap(),
+            "nope"
+        );
+
+        // Panic(0x11) arithmetic underflow or overflow
+        let mut panic_data = hex::decode("4e487b71").unwrap();
+        panic_data.extend_from_slice(&U256::from(0x11u64).to_big_endian());
+        assert_eq!(
+            get_message_from_revert_data(&format!("0x{}", hex::encode(&panic_data))).unwrap(),
+            "arithmetic underflow or overflow"
+        );
+
+        // Custom 4-byte error and empty revert data yield empty message -> "execution reverted"
+        assert_eq!(get_message_from_revert_data("0xdeadbeef").unwrap(), "");
+        assert_eq!(get_message_from_revert_data("0x").unwrap(), "");
+        let revert_err: RpcErrorMetadata = RpcErr::Revert {
+            data: "0xdeadbeef".to_owned(),
+        }
+        .into();
+        assert_eq!(revert_err.code, 3);
+        assert_eq!(revert_err.message, "execution reverted");
+
+        let halt_err: RpcErrorMetadata = RpcErr::Halt {
+            reason: "invalid opcode".to_owned(),
+            gas_used: 21_000,
+        }
+        .into();
+        assert_eq!(halt_err.code, -32000);
+
+        let vm_err: RpcErrorMetadata = RpcErr::Vm("boom".to_owned()).into();
+        assert_eq!(vm_err.code, -32000);
     }
 }

@@ -58,6 +58,9 @@ impl LEVM {
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(), EvmError> {
         refresh_custom_precompiles_for_header(db, &block.header);
+        if let Some(custom) = db.custom_precompiles.clone() {
+            custom.on_before_replay_block(db, block)?;
+        }
         Self::prepare_block(block, db, vm_type, crypto)?;
 
         // Executes transactions and stops when the index matches the stop index.

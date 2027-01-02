@@ -446,7 +446,7 @@ impl CallBundleRequest {
         // One deadline for the whole request: reading the chain, waiting for an execution
         // slot, decoding and running the bundle.
         let started = Instant::now();
-        let budget = self.time_budget();
+        let budget = self.time_budget_with_cap(context.configured_evm_timeout().flatten());
         let fields = self.block_fields()?;
         let gas_cap = context.rpc_gas_cap;
         if let Some(gas_limit) = fields.gas_limit
@@ -605,6 +605,14 @@ impl CallBundleRequest {
         match self.timeout {
             None | Some(0) => DEFAULT_CALL_BUNDLE_TIMEOUT,
             Some(millis) => Duration::from_millis(millis).min(MAX_CALL_BUNDLE_TIMEOUT),
+        }
+    }
+
+    fn time_budget_with_cap(&self, configured_evm_timeout: Option<Duration>) -> Duration {
+        let budget = self.time_budget();
+        match configured_evm_timeout {
+            Some(cfg_timeout) if !cfg_timeout.is_zero() => budget.min(cfg_timeout),
+            _ => budget,
         }
     }
 

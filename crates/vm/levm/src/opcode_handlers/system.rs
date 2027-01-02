@@ -1414,9 +1414,12 @@ impl<'a> VM<'a> {
         // Increment sender nonce (irreversible change)
         self.increment_account_nonce(deployer)?;
 
-        // Deployment will fail (consuming all gas) if the contract already exists.
+        // Deployment will fail (consuming all gas) if the contract already exists or if BSC
+        // prohibits executing a frame whose `contract.address` is `block.coinbase`.
         let new_account = self.get_account_mut(new_address)?;
-        if new_account.create_would_collide() {
+        if new_account.create_would_collide()
+            || (self.env.prohibit_coinbase_execution && new_address == self.env.coinbase)
+        {
             // Per EELS: on collision, regular gas stays consumed (not returned).
             // The NEW_ACCOUNT state gas is refunded only if it was charged (target
             // not alive) — EELS `if new_account_charged: credit_state_gas_refund`.
@@ -1424,8 +1427,13 @@ impl<'a> VM<'a> {
                 self.credit_state_gas_refund(self.state_gas_new_account)?;
             }
             self.current_call_frame.stack.push(FAIL)?;
-            self.tracer
-                .exit_early(gas_limit, Some("CreateAccExists".to_string()))?;
+            let reason = if self.env.prohibit_coinbase_execution && new_address == self.env.coinbase
+            {
+                "coinbase execution prohibited"
+            } else {
+                "CreateAccExists"
+            };
+            self.tracer.exit_early(gas_limit, Some(reason.to_string()))?;
             return Ok(OpcodeResult::Continue);
         }
 
@@ -1658,9 +1666,11 @@ impl<'a> VM<'a> {
                 is_delegate,
             )?;
         } else if self.env.prohibit_coinbase_execution
-            && ((is_static && code_address == self.env.coinbase)
-                || (!bytecode.as_ref().is_none_or(Code::is_empty)
-                    && code_address == self.env.coinbase))
+            && to == self.env.coinbase
+            && (is_static
+                || is_delegate
+                || callcode_target.is_some()
+                || !bytecode.as_ref().is_none_or(Code::is_empty))
         {
             if self.current_call_frame.stack.len() >= crate::constants::STACK_LIMIT {
                 return Err(ExceptionalHalt::StackOverflow.into());

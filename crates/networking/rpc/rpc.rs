@@ -6235,9 +6235,11 @@ mod tests {
         let syncing = |current_block: &str, highest_block: &str| {
             serde_json::json!({
                 "syncing": true,
-                "startingBlock": "0x0",
-                "currentBlock": current_block,
-                "highestBlock": highest_block,
+                "status": {
+                    "startingBlock": "0x0",
+                    "currentBlock": current_block,
+                    "highestBlock": highest_block,
+                },
             })
         };
 

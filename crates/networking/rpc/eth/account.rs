@@ -18,7 +18,7 @@ use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::warm_start::ForegroundGuard;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountState, BlockHeader, BlockNumber};
-use ethrex_common::{Address, BigEndianHash, H256, U256, serde_utils};
+use ethrex_common::{Address, BigEndianHash, H256, U256};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use ethrex_vm::VmDatabase;
 
@@ -81,22 +81,38 @@ pub struct GetProofRequest {
     pub block: BlockIdentifierOrHash,
 }
 
+/// Decodes a storage slot key matching `go-bsc` `decodeStorageKey`: strips optional `0x`/`0X`,
+/// left-pads odd hex lengths with `'0'`, rejects keys longer than 64 hex chars, and treats empty
+/// `""` / `"0x"` as slot `0`.
+fn decode_storage_key(key: &str) -> Result<(H256, usize), String> {
+    let digits = key
+        .strip_prefix("0x")
+        .or_else(|| key.strip_prefix("0X"))
+        .unwrap_or(key);
+    if digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid storage key: {key}"));
+    }
+    if digits.is_empty() {
+        return Ok((H256::zero(), 0));
+    }
+    let padded = if digits.len() % 2 == 1 {
+        format!("0{digits}")
+    } else {
+        digits.to_owned()
+    };
+    let decoded = hex::decode(&padded).map_err(|_| format!("invalid storage key: {key}"))?;
+    let mut slot = [0u8; 32];
+    slot[32 - decoded.len()..].copy_from_slice(&decoded);
+    Ok((H256::from(slot), digits.len()))
+}
+
 /// Parses an `eth_getProof` storage key into its slot and its echo form.
 /// A key with 63 or 64 hex digits echoes as 32 bytes; any other key echoes
 /// as a minimal quantity.
 fn parse_storage_key(key: &str) -> Result<(H256, String), RpcErr> {
-    let invalid = || RpcErr::InvalidParams(format!("invalid storage key: {key}"));
-    let digits = key.strip_prefix("0x").ok_or_else(invalid)?;
-    if digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-    let value = if digits.is_empty() {
-        U256::zero()
-    } else {
-        U256::from_str_radix(digits, 16).map_err(|_| invalid())?
-    };
-    let slot = H256::from_uint(&value);
-    let echo = if digits.len() >= 63 {
+    let (slot, digits_len) = decode_storage_key(key).map_err(RpcErr::InvalidParams)?;
+    let value = U256::from_big_endian(slot.as_bytes());
+    let echo = if digits_len >= 63 {
         format!("{slot:#x}")
     } else {
         format!("{value:#x}")
@@ -677,7 +693,9 @@ impl RpcHandler for GetStorageAtRequest {
         if params.len() != 2 && params.len() != 3 {
             return Err(RpcErr::BadParams("Expected 2 or 3 params".to_owned()));
         };
-        let storage_slot_u256 = serde_utils::u256::deser_hex_or_dec_str(&*params[1])?;
+        let raw_key: String = serde_json::from_str(params[1].get())?;
+        let (slot_h256, _) = decode_storage_key(&raw_key).map_err(RpcErr::BadParams)?;
+        let storage_slot_u256 = U256::from_big_endian(slot_h256.as_bytes());
         Ok(GetStorageAtRequest {
             address: serde_json::from_str(params[0].get())?,
             storage_slot: H256::from_uint(&storage_slot_u256),
@@ -2672,7 +2690,6 @@ mod tests {
         for keys in [
             json!(["0xzz"]),
             json!([key_66]),
-            json!(["01"]),
             json!([1]),
             json!("0x1"),
         ] {
@@ -3648,5 +3665,22 @@ mod tests {
             call_req.handle_typed(&context).await.unwrap(),
             expected_96(1, 2, b2.header.timestamp)
         );
+    }
+
+    #[test]
+    fn decode_storage_key_matches_go_bsc() {
+        assert_eq!(
+            decode_storage_key("10").unwrap(),
+            (H256::from_low_u64_be(0x10), 2)
+        );
+        assert_eq!(decode_storage_key("0x").unwrap(), (H256::zero(), 0));
+        assert_eq!(
+            decode_storage_key("0X0a").unwrap(),
+            (H256::from_low_u64_be(0x0a), 2)
+        );
+        let full = "a".repeat(64);
+        assert_eq!(decode_storage_key(&full).unwrap().1, 64);
+        assert!(decode_storage_key(&"a".repeat(65)).is_err());
+        assert!(decode_storage_key("0xzz").is_err());
     }
 }

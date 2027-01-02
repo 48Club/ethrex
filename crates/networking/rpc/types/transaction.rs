@@ -1,5 +1,5 @@
 use crate::{
-    types::flat::{FlatFieldsWithGasPrice, HexU64, HexU64Opt},
+    types::flat::{FlatFieldsWithGasPrice, HexU64Opt},
     utils::RpcErr,
 };
 use ethrex_common::{
@@ -56,11 +56,7 @@ pub struct RpcTransaction {
     #[serde(with = "serde_utils::u64::hex_str_opt")]
     block_number: Option<BlockNumber>,
     block_hash: Option<BlockHash>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "serde_utils::u64::hex_str_opt"
-    )]
+    #[serde(default, with = "serde_utils::u64::hex_str_opt")]
     block_timestamp: Option<u64>,
     #[serde(skip)]
     base_fee_per_gas: Option<u64>,
@@ -106,9 +102,7 @@ impl Serialize for RpcTransactionRef<'_> {
         tx.serialize(FlatFieldsWithGasPrice(&mut map, gas_price_override))?;
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
-        if let Some(ts) = block_timestamp {
-            map.serialize_entry("blockTimestamp", &HexU64(*ts))?;
-        }
+        map.serialize_entry("blockTimestamp", &HexU64Opt(*block_timestamp))?;
         map.serialize_entry("from", from)?;
         map.serialize_entry("hash", hash)?;
         map.serialize_entry("transactionIndex", &HexU64Opt(*transaction_index))?;
@@ -298,11 +292,7 @@ mod tests {
         #[serde(with = "serde_utils::u64::hex_str_opt")]
         block_number: Option<BlockNumber>,
         block_hash: Option<BlockHash>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "serde_utils::u64::hex_str_opt"
-        )]
+        #[serde(default, with = "serde_utils::u64::hex_str_opt")]
         block_timestamp: Option<u64>,
         from: Address,
         hash: H256,

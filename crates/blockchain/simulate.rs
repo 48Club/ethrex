@@ -896,7 +896,11 @@ fn build_sim_transaction(
             (gas.min(budget_remaining), gas > budget_remaining)
         }
         None => {
-            let auto = remaining_block_gas.min(get_max_allowed_gas_limit(header.gas_limit, fork));
+            let auto = if gas_tally.validation {
+                remaining_block_gas.min(get_max_allowed_gas_limit(header.gas_limit, fork))
+            } else {
+                remaining_block_gas
+            };
             (auto.min(budget_remaining), auto > budget_remaining)
         }
     };
