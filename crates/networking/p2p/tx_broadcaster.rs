@@ -778,6 +778,7 @@ mod tests {
             next_peer_idx: 0,
             free_indices: Vec::new(),
             tx_broadcasting_time_interval: BROADCAST_INTERVAL_MS,
+            chain_hooks: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 

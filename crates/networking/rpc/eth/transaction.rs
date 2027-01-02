@@ -429,9 +429,10 @@ async fn serialized_transaction(
         };
         let mut transaction =
             RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
-        if let Ok(Some(hdr)) = storage.get_block_header_by_hash(block_hash) {
-            transaction = transaction.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
-        }
+        let hdr = storage
+            .get_block_header_by_hash(block_hash)?
+            .ok_or_else(|| RpcErr::Internal(format!("no header of block {block_hash:#x}")))?;
+        transaction = transaction.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
         block::serialize_result(&transaction).map(Some)
     })
     .await?;
@@ -443,35 +444,40 @@ async fn serialized_transaction(
     Ok(json)
 }
 
-/// The transaction at `index` of canonical block `number`, with the block's hash, decoding
-/// only that transaction of the body; `None` when there is no such block or transaction.
+/// The transaction at `index` of block `hash`, whose number is `number`, canonical or not,
+/// decoding only that transaction of the body; `None` past its last transaction. Every read is
+/// by the hash, so a reorg meanwhile cannot make it another block's.
 ///
-/// A miss is read again through [`block::get_block_body`], whose whole body tells a
-/// missing body from an index past its last transaction: a body missing below the earliest
-/// block with history is pruned history, as the by-index getters always reported it.
+/// A body missing below the earliest block with history is pruned history. Backfill may have
+/// stored it and lowered that block since the first read, so it is looked for again.
+async fn transaction_of_block(
+    storage: &Store,
+    number: BlockNumber,
+    hash: BlockHash,
+    index: usize,
+) -> Result<Option<Transaction>, RpcErr> {
+    let found = match storage.get_block_transactions_at(hash, vec![index]).await? {
+        Some(found) => Some(found),
+        None => {
+            block::ensure_history_retained(storage, number).await?;
+            storage.get_block_transactions_at(hash, vec![index]).await?
+        }
+    };
+    Ok(found.and_then(|(_, transactions)| transactions.into_iter().next().flatten()))
+}
+
+/// The transaction at `index` of canonical block `number`, with the block's hash; `None` when
+/// there is no such block or transaction. See [`transaction_of_block`].
 async fn canonical_transaction_at(
     storage: &Store,
     number: BlockNumber,
     index: usize,
 ) -> Result<Option<(BlockHash, Transaction)>, RpcErr> {
-    if let Some(block_hash) = storage.get_canonical_block_hash_sync(number)?
-        && let Some(transaction) = storage
-            .get_transaction_by_location(block_hash, index as u64)
-            .await?
-    {
-        return Ok(Some((block_hash, transaction)));
-    }
-    let Some(body) = block::get_block_body(storage, number).await? else {
+    let Some(hash) = block::canonical_hash_at(storage, Some(number)).await? else {
         return Ok(None);
     };
-    let Some(header) = storage.get_block_header(number)? else {
-        return Ok(None);
-    };
-    Ok(body
-        .transactions
-        .into_iter()
-        .nth(index)
-        .map(|transaction| (header.hash(), transaction)))
+    let transaction = transaction_of_block(storage, number, hash, index).await?;
+    Ok(transaction.map(|transaction| (hash, transaction)))
 }
 
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
@@ -515,10 +521,9 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             Some(number) => number,
             _ => return Ok(None),
         };
-        // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
+        let storage = &context.storage;
+        let Some(tx) =
+            transaction_of_block(storage, block_number, self.block, self.transaction_index).await?
         else {
             return Ok(None);
         };
@@ -528,19 +533,18 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             Some(self.block),
             Some(self.transaction_index),
         )?;
-        if let Ok(Some(hdr)) = context.storage.get_block_header_by_hash(self.block) {
-            tx = tx.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
-        }
+        let hdr = storage
+            .get_block_header_by_hash(self.block)?
+            .ok_or_else(|| RpcErr::Internal(format!("no header of block {:#x}", self.block)))?;
+        tx = tx.with_mined_block_meta(hdr.timestamp, hdr.base_fee_per_gas);
         Ok(Some(tx))
     }
 }
 
 impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
-    /// height names the block `handle_typed` reads the transaction from, and its result is
-    /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// height has its result kept by that hash and the index; any other hash, or a
+    /// transaction not found that way, is answered as `handle_typed` answers it, never kept.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -2359,5 +2363,140 @@ mod simulation_gas_cap_tests {
             result.get("error").is_some(),
             "the capped run must revert: {result}"
         );
+    }
+}
+
+#[cfg(test)]
+mod non_canonical_block_tx_tests {
+    use crate::response::RpcOutput;
+    use crate::rpc::{dispatch_public_request, map_http_requests};
+    use crate::test_utils::{
+        TestContext, context_without_p2p, legacy_tx_for_test, setup_store, test_header,
+    };
+    use crate::utils::{RpcErr, RpcRequest};
+    use ethrex_common::types::{Block, BlockBody, BlockHeader};
+    use ethrex_crypto::NativeCrypto;
+    use serde_json::{Value, json};
+
+    fn block(number: u64, timestamp: u64) -> Block {
+        let header = BlockHeader {
+            timestamp,
+            ..test_header(number)
+        };
+        let transactions = [timestamp, timestamp + 1].map(legacy_tx_for_test);
+        Block::new(
+            header,
+            BlockBody {
+                transactions: transactions.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    async fn ask(context: &TestContext, method: &str, params: Value) -> Value {
+        let request: RpcRequest = serde_json::from_value(
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+        .unwrap();
+        let typed = map_http_requests(&request, (*context).clone())
+            .await
+            .unwrap();
+        let raw = dispatch_public_request(&request, context).await.unwrap();
+        let raw: Value = match raw {
+            RpcOutput::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            RpcOutput::Value(value) => value,
+        };
+        assert_eq!(raw, typed, "{method} {params}");
+        typed
+    }
+
+    /// `eth_getTransactionByBlockHashAndIndex` on a non-canonical sibling block MUST return
+    /// that sibling block's own transaction, `blockHash`, `blockTimestamp`, and `gasPrice`.
+    #[tokio::test]
+    async fn non_canonical_sibling_returns_own_tx_and_metadata() {
+        let store = setup_store().await;
+        let canonical = block(1, 1000);
+        let sibling = block(1, 1500);
+        store.add_block(canonical.clone()).await.unwrap();
+        store.add_block(sibling.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, canonical.hash(), None, None)
+            .await
+            .unwrap();
+        let context = context_without_p2p(store);
+
+        for (blk, canonical_flag) in [(&canonical, true), (&sibling, false)] {
+            let hash = json!(blk.hash());
+            let expected = &blk.body.transactions[1];
+            let tx = ask(
+                &context,
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([hash, "0x1"]),
+            )
+            .await;
+            assert_eq!(tx["hash"], json!(expected.hash(&NativeCrypto)));
+            assert_eq!(tx["blockHash"], hash);
+            assert_eq!(tx["blockTimestamp"], json!(format!("{:#x}", blk.header.timestamp)));
+            assert_eq!(tx["gasPrice"], json!(format!("{:#x}", expected.gas_price())));
+            if canonical_flag {
+                let by_num = ask(
+                    &context,
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    json!(["0x1", "0x1"]),
+                )
+                .await;
+                assert_eq!(by_num, tx);
+            }
+            let none = ask(
+                &context,
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([hash, "0x2"]),
+            )
+            .await;
+            assert_eq!(none, Value::Null);
+        }
+    }
+
+    /// Pruned blocks (canonical or non-canonical sibling) below `earliest_block_number`
+    /// MUST return `PrunedHistoryUnavailable`.
+    #[tokio::test]
+    async fn pruned_blocks_return_pruned_history_unavailable() {
+        let store = setup_store().await;
+        let (pruned, sibling, second) = (block(1, 1000), block(1, 1500), block(2, 2000));
+        store
+            .add_block_headers(vec![pruned.header.clone(), sibling.header.clone()])
+            .await
+            .unwrap();
+        store.add_block(second.clone()).await.unwrap();
+        store
+            .forkchoice_update(vec![(1, pruned.hash())], 2, second.hash(), None, None)
+            .await
+            .unwrap();
+        store.update_earliest_block_number(2).await.unwrap();
+        let context = context_without_p2p(store);
+        for (method, params) in [
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([pruned.hash(), "0x0"]),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                json!([sibling.hash(), "0x0"]),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                json!(["0x1", "0x0"]),
+            ),
+        ] {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let answer = dispatch_public_request(&request, &context).await;
+            assert!(
+                matches!(answer, Err(RpcErr::PrunedHistoryUnavailable(_))),
+                "{method} {params}: {answer:?}"
+            );
+        }
     }
 }

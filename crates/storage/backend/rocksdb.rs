@@ -2782,6 +2782,8 @@ fn multi_get_pinned_unsorted_or_dup(
 pub struct RocksDBBackend {
     /// RocksDB instance paired with pre-resolved column family handles.
     db: Arc<RocksDBHandle>,
+    /// Shared pure storage-key Keccak-256 digest table.
+    slot_hashes: Arc<crate::slot_hashes::SlotHashes>,
     /// Reusable stateless read view so `begin_read()` avoids a per-call heap allocation.
     read_view: Arc<dyn StorageReadView>,
     /// Retained DB `Options` when RocksDB statistics are enabled, so block-cache
@@ -3878,6 +3880,7 @@ impl RocksDBBackend {
 
         Ok(Self {
             db,
+            slot_hashes: Arc::default(),
             read_view,
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
             block_caches: Some(block_caches),
@@ -3932,6 +3935,7 @@ impl RocksDBBackend {
         });
         Ok(Self {
             db,
+            slot_hashes: Arc::default(),
             read_view,
             db_opts: None,
             block_caches: None,
@@ -4074,6 +4078,11 @@ fn build_uniform_synthetic_sst_probes(table: &'static str) -> Vec<Vec<Vec<u8>>> 
 }
 
 impl StorageBackend for RocksDBBackend {
+    #[inline]
+    fn slot_hashes(&self) -> Option<&Arc<crate::slot_hashes::SlotHashes>> {
+        Some(&self.slot_hashes)
+    }
+
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
         let cf = self
             .db
