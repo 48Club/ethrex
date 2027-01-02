@@ -233,38 +233,6 @@ const STORAGE_HEAL_WRITE_FLUSH_NODES: usize = 10_000;
 ///    - if it has no missing children, we store it in the db
 ///    - if the node has missing children, we store it in our healing_queue, which is preserved between calls
 #[allow(
-    dead_code,
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::expect_used,
-    clippy::too_many_arguments
-)]
-pub async fn heal_storage_trie_with_barrier(
-    state_root: H256,
-    storage_accounts: &mut AccountStorageRoots,
-    peers: &mut PeerHandler,
-    store: Store,
-    healing_queue: StorageHealingQueue,
-    staleness_timestamp: u64,
-    global_leafs_healed: &mut u64,
-    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
-) -> Result<bool, SyncError> {
-    let mut cursor = H256::zero();
-    heal_storage_trie_with_cursor(
-        state_root,
-        storage_accounts,
-        peers,
-        store,
-        healing_queue,
-        staleness_timestamp,
-        global_leafs_healed,
-        cycle_barrier,
-        &mut cursor,
-    )
-    .await
-}
-
-#[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::expect_used,
@@ -300,7 +268,7 @@ pub async fn heal_storage_trie_with_cursor(
         &parked_mega_accounts,
         &completed_in_pass,
         &mut heavy_download_queue,
-    );
+    )?;
     let download_queue = get_initial_downloads_batch(
         &store,
         state_root,
@@ -313,7 +281,7 @@ pub async fn heal_storage_trie_with_cursor(
         &parked_mega_accounts,
         &completed_in_pass,
         MAX_ACTIVE_FAST_MEDIUM_CONTRACTS,
-    );
+    )?;
     debug!(
         initial_accounts_count = download_queue.len(),
         pinned_mega_count = active_mega_accounts.len(),
@@ -464,10 +432,9 @@ pub async fn heal_storage_trie_with_cursor(
                         request_id,
                         source: _err,
                     }) => {
-                        let inflight_request = state
-                            .requests
-                            .remove(&request_id)
-                            .expect("request disappeared");
+                        let Some(inflight_request) = state.requests.remove(&request_id) else {
+                            continue;
+                        };
                         state.failed_downloads += 1;
                         let peer_id = inflight_request.peer_id;
                         requeue_requests_by_lane(
@@ -506,8 +473,7 @@ pub async fn heal_storage_trie_with_cursor(
                     &mut state.maximum_length_seen,
                     &mut nodes_to_write,
                     &mut completed_roots_pending_flush,
-                )
-                .expect("We shouldn't be getting store errors");
+                )?;
             }
         }
 
@@ -590,7 +556,7 @@ pub async fn heal_storage_trie_with_cursor(
                 &state.parked_mega_accounts,
                 &state.completed_in_pass,
                 &mut state.heavy_download_queue,
-            );
+            )?;
         }
 
         // Step 2b: Keep up to `MAX_ACTIVE_FAST_MEDIUM_CONTRACTS` Fast/Medium contracts sweeping
@@ -618,7 +584,7 @@ pub async fn heal_storage_trie_with_cursor(
                 &state.parked_mega_accounts,
                 &state.completed_in_pass,
                 want,
-            );
+            )?;
             state.download_queue.extend(next_batch);
         }
 
@@ -649,7 +615,7 @@ pub async fn heal_storage_trie_with_cursor(
                 &state.parked_mega_accounts,
                 &state.completed_in_pass,
                 &mut state.heavy_download_queue,
-            );
+            )?;
             if ring_idx < ordered_ring.len() {
                 state.download_queue = get_initial_downloads_batch(
                     &state.store,
@@ -663,7 +629,7 @@ pub async fn heal_storage_trie_with_cursor(
                     &state.parked_mega_accounts,
                     &state.completed_in_pass,
                     MAX_ACTIVE_FAST_MEDIUM_CONTRACTS,
-                );
+                )?;
             }
             if !state.download_queue.is_empty()
                 || !state.heavy_download_queue.is_empty()
@@ -685,7 +651,7 @@ pub async fn heal_storage_trie_with_cursor(
                     &state.parked_mega_accounts,
                     &state.completed_in_pass,
                     &mut state.heavy_download_queue,
-                );
+                )?;
                 let retry_batch = get_initial_downloads_batch(
                     &state.store,
                     state.state_root,
@@ -698,7 +664,7 @@ pub async fn heal_storage_trie_with_cursor(
                     &state.parked_mega_accounts,
                     &state.completed_in_pass,
                     MAX_ACTIVE_FAST_MEDIUM_CONTRACTS,
-                );
+                )?;
                 if !retry_batch.is_empty()
                     || !state.heavy_download_queue.is_empty()
                     || ring_idx < ordered_ring.len()
@@ -1245,7 +1211,7 @@ enum InitialHealOutcome {
     RetireEmptyOrVerified(H256, Option<H256>),
 }
 
-#[allow(clippy::expect_used, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn seed_pinned_mega_contracts(
     store: &Store,
     state_root: H256,
@@ -1256,23 +1222,21 @@ fn seed_pinned_mega_contracts(
     parked_mega_accounts: &HashSet<Nibbles>,
     completed_in_pass: &HashSet<H256>,
     heavy_download_queue: &mut BinaryHeap<DepthOrderedRequest>,
-) {
+) -> Result<(), SyncError> {
     if active_mega_accounts.len() >= MAX_CONCURRENT_MEGA_CONTRACTS
         || account_paths.mega_healed_accounts.is_empty()
         || current_unix_time() > staleness_timestamp
     {
-        return;
+        return Ok(());
     }
     account_paths
         .mega_healed_accounts
         .retain(|acc| account_paths.healed_accounts.contains(acc));
     if account_paths.mega_healed_accounts.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let trie = store
-        .open_locked_state_trie(state_root)
-        .expect("We should be able to open the store");
+    let trie = store.open_locked_state_trie(state_root)?;
     let candidates: Vec<H256> = account_paths.mega_healed_accounts.iter().copied().collect();
     let mut retired: Vec<(H256, Option<H256>, bool)> = Vec::new();
 
@@ -1291,14 +1255,11 @@ fn seed_pinned_mega_contracts(
         {
             continue;
         }
-        let Some(rlp) = trie
-            .get(acc.as_bytes())
-            .expect("We should be able to open the store")
-        else {
+        let Some(rlp) = trie.get(acc.as_bytes())? else {
             retired.push((acc, None, false));
             continue;
         };
-        let account = AccountState::decode(&rlp).expect("We should have a valid account");
+        let account = AccountState::decode(&rlp)?;
         if account.storage_root == EMPTY_TRIE_HASH {
             retired.push((acc, None, false));
             continue;
@@ -1337,9 +1298,10 @@ fn seed_pinned_mega_contracts(
             account_paths.record_reused_storage();
         }
     }
+    Ok(())
 }
 
-#[allow(clippy::expect_used, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn get_initial_downloads_batch(
     store: &Store,
     state_root: H256,
@@ -1352,13 +1314,11 @@ fn get_initial_downloads_batch(
     parked_mega_accounts: &HashSet<Nibbles>,
     completed_in_pass: &HashSet<H256>,
     max_batch: usize,
-) -> BinaryHeap<DepthOrderedRequest> {
+) -> Result<BinaryHeap<DepthOrderedRequest>, SyncError> {
     if max_batch == 0 {
-        return BinaryHeap::new();
+        return Ok(BinaryHeap::new());
     }
-    let trie = store
-        .open_locked_state_trie(state_root)
-        .expect("We should be able to open the store");
+    let trie = store.open_locked_state_trie(state_root)?;
     let mut heap = BinaryHeap::new();
     let mut inspected = 0usize;
     while heap.len() < max_batch
@@ -1395,32 +1355,32 @@ fn get_initial_downloads_batch(
             break;
         }
         inspected = inspected.saturating_add(candidates.len());
-        let outcomes: Vec<InitialHealOutcome> = candidates
+        let outcomes: Vec<Result<InitialHealOutcome, SyncError>> = candidates
             .par_iter()
             .map(|acc_path| {
-                let Some(rlp) = trie
-                    .get(acc_path.as_bytes())
-                    .expect("We should be able to open the store")
-                else {
-                    return InitialHealOutcome::RetireEmptyOrVerified(*acc_path, None);
+                let Some(rlp) = trie.get(acc_path.as_bytes())? else {
+                    return Ok(InitialHealOutcome::RetireEmptyOrVerified(*acc_path, None));
                 };
-                let account = AccountState::decode(&rlp).expect("We should have a valid account");
+                let account = AccountState::decode(&rlp)?;
                 if account.storage_root == EMPTY_TRIE_HASH {
-                    return InitialHealOutcome::RetireEmptyOrVerified(*acc_path, None);
+                    return Ok(InitialHealOutcome::RetireEmptyOrVerified(*acc_path, None));
                 }
                 if account_paths.is_verified_for_root(*acc_path, account.storage_root) {
-                    return InitialHealOutcome::RetireEmptyOrVerified(
+                    return Ok(InitialHealOutcome::RetireEmptyOrVerified(
                         *acc_path,
                         Some(account.storage_root),
-                    );
+                    ));
                 }
-                InitialHealOutcome::NeedsDiskCheck(*acc_path, account.storage_root)
+                Ok(InitialHealOutcome::NeedsDiskCheck(
+                    *acc_path,
+                    account.storage_root,
+                ))
             })
             .collect();
 
         let mut to_check_disk: Vec<(H256, H256)> = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
-            match outcome {
+            match outcome? {
                 InitialHealOutcome::NeedsDiskCheck(acc, root) => to_check_disk.push((acc, root)),
                 InitialHealOutcome::RetireEmptyOrVerified(acc, maybe_root) => {
                     account_paths.healed_accounts.remove(&acc);
@@ -1459,7 +1419,7 @@ fn get_initial_downloads_batch(
             }
         }
     }
-    heap
+    Ok(heap)
 }
 
 /// Returns the full paths to the node's missing children and grandchildren

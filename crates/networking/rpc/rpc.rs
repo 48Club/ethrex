@@ -3400,10 +3400,7 @@ fn is_ws_origin_allowed(allowed_origins: &[String], origin_header: &str) -> bool
         if r_host != b_host {
             return false;
         }
-        if let Some(ref p) = r_port
-            && r_port.as_deref() != b_port.as_deref()
-        {
-            let _ = p;
+        if r_port.is_some() && r_port != b_port {
             return false;
         }
         true
@@ -3728,12 +3725,6 @@ async fn serve_read_only_request(
             Ok(RpcOutput::Raw(Bytes::from_static(b"false"))),
         );
     }
-    if request.method == "net_peerCount" && context.peer_handler.is_none() {
-        return response_parts::<RpcErr>(
-            &request.id,
-            Ok(RpcOutput::Raw(Bytes::from_static(b"\"0x0\""))),
-        );
-    }
     serve_public_request(request, context).await
 }
 
@@ -3848,6 +3839,7 @@ fn check_read_only_by_hash_canonical_guard(
 }
 
 /// The response to a public request body (one request or a batch), parsed or not.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn serve_public_body(
     context: &RpcApiContext,
     parsed: Result<RpcRequestWrapper, serde_json::Error>,
@@ -5175,14 +5167,7 @@ fn build_cors_layer(domains: Option<&[String]>) -> CorsLayer {
 }
 
 fn handle_rpc_modules(req: &RpcRequest, context: &RpcApiContext) -> Result<Value, RpcErr> {
-    if let Some(params) = req.params.as_deref()
-        && !params.is_empty()
-    {
-        return Err(RpcErr::BadParams(format!(
-            "Expected no params and {} were provided",
-            params.len()
-        )));
-    }
+    ensure_no_params(req)?;
     let mut names: Vec<&'static str> = context
         .allowed_namespaces
         .iter()
@@ -5867,37 +5852,16 @@ pub fn map_mempool_requests(req: &RpcRequest, contex: RpcApiContext) -> Result<V
     match req.method.as_str() {
         // TODO: The endpoint name matches geth's endpoint for compatibility, consider changing it in the future
         "txpool_content" => {
-            if let Some(params) = req.params.as_deref()
-                && !params.is_empty()
-            {
-                return Err(RpcErr::BadParams(format!(
-                    "Expected no params and {} were provided",
-                    params.len()
-                )));
-            }
+            ensure_no_params(req)?;
             mempool::content(contex)
         }
         "txpool_contentFrom" => mempool::content_from(&req.params, contex),
         "txpool_status" => {
-            if let Some(params) = req.params.as_deref()
-                && !params.is_empty()
-            {
-                return Err(RpcErr::BadParams(format!(
-                    "Expected no params and {} were provided",
-                    params.len()
-                )));
-            }
+            ensure_no_params(req)?;
             mempool::status(contex)
         }
         "txpool_inspect" => {
-            if let Some(params) = req.params.as_deref()
-                && !params.is_empty()
-            {
-                return Err(RpcErr::BadParams(format!(
-                    "Expected no params and {} were provided",
-                    params.len()
-                )));
-            }
+            ensure_no_params(req)?;
             mempool::inspect(contex)
         }
         unknown_mempool_method => Err(RpcErr::MethodNotFound(unknown_mempool_method.to_owned())),

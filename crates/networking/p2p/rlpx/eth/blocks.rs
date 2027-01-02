@@ -583,11 +583,11 @@ fn decode_wire_block_body(
     } else {
         (None, decoder)
     };
-    while !decoder.is_done() {
+    if !decoder.is_done() {
         let (_extra, next) = decoder.get_encoded_item_ref()?;
         decoder = next;
     }
-    let _ = decoder.finish_unchecked();
+    let _ = decoder.finish()?;
     Ok((
         BlockBody {
             transactions,
@@ -710,11 +710,11 @@ impl RLPxMessage for NewBlockMessage {
             raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
             block_dec = next;
         }
-        while !block_dec.is_done() {
+        if !block_dec.is_done() {
             let (_extra, next) = block_dec.get_encoded_item_ref()?;
             block_dec = next;
         }
-        let _ = block_dec.finish_unchecked();
+        let _ = block_dec.finish()?;
         let (total_difficulty, mut decoder): (U256, _) = decoder.decode_field("totalDifficulty")?;
         if !decoder.is_done() {
             let (sidecars, next) = decoder.get_encoded_item_ref()?;
@@ -724,16 +724,16 @@ impl RLPxMessage for NewBlockMessage {
                     sidecars.len()
                 )));
             }
-            if !(sidecars.len() == 1 && sidecars[0] == 0xc0) || raw_sidecars.is_none() {
+            if sidecars != [0xc0] || raw_sidecars.is_none() {
                 raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
             }
             decoder = next;
         }
-        while !decoder.is_done() {
+        if !decoder.is_done() {
             let (_extra, next) = decoder.get_encoded_item_ref()?;
             decoder = next;
         }
-        let _ = decoder.finish_unchecked();
+        let _ = decoder.finish()?;
         Ok(Self {
             block: Block::new(
                 header,

@@ -9226,25 +9226,6 @@ impl Store {
         }
     }
 
-    /// Classifies persisted `STORAGE_TRIE_NODES` state for a batch of `(account_hash, expected_root)`
-    /// contracts in parallel using a single shared [`StorageReadView`].
-    pub fn classify_storage_trie_status_batch(
-        &self,
-        candidates: &[(H256, H256)],
-    ) -> Result<Vec<StorageTrieDiskStatus>, StoreError> {
-        use rayon::prelude::*;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        let view = self.backend.begin_read()?;
-        candidates
-            .par_iter()
-            .map(|&(account_hash, expected_root)| {
-                classify_single_storage_trie_status(view.as_ref(), account_hash, expected_root)
-            })
-            .collect()
-    }
-
     /// Fast batched point-lookup check returning `true` for each `(account_hash, expected_root)`
     /// whose 66-byte storage trie root key in `STORAGE_TRIE_NODES` already exists and hashes to
     /// `expected_root` (zero `prefix_iterator` allocations on misses).
@@ -9371,7 +9352,14 @@ impl Store {
                 }
                 Node::Leaf(leaf) => {
                     let full_path = path.concat(&leaf.partial);
-                    let account_hash = H256::from_slice(&full_path.to_bytes());
+                    let key_bytes = full_path.to_bytes();
+                    if key_bytes.len() != 32 {
+                        return Err(StoreError::Custom(format!(
+                            "corrupt snap trie leaf path length: {}",
+                            key_bytes.len()
+                        )));
+                    }
+                    let account_hash = H256::from_slice(&key_bytes);
                     let acct = AccountState::decode(&leaf.value)?;
                     out.total_accounts += 1;
                     if acct.code_hash != *EMPTY_KECCAK_HASH
@@ -9643,7 +9631,14 @@ impl Store {
                         }
                         Node::Leaf(leaf) => {
                             let full_path = path.concat(&leaf.partial);
-                            let account_hash = H256::from_slice(&full_path.to_bytes());
+                            let key_bytes = full_path.to_bytes();
+                            if key_bytes.len() != 32 {
+                                return Err(StoreError::Custom(format!(
+                                    "corrupt snap trie leaf path length: {}",
+                                    key_bytes.len()
+                                )));
+                            }
+                            let account_hash = H256::from_slice(&key_bytes);
                             let acct = AccountState::decode(&leaf.value)?;
                             res.accounts += 1;
                             if acct.code_hash != *EMPTY_KECCAK_HASH
@@ -22453,7 +22448,7 @@ impl PendingTrieRoots {
 
 /// Classification of a contract's persisted MPT storage nodes in `STORAGE_TRIE_NODES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageTrieDiskStatus {
+enum StorageTrieDiskStatus {
     /// Root node at `(account_hash, [])` exists and hashes to the expected `storage_root`.
     CompleteRootMatch,
     /// Zero non-empty nodes exist in `STORAGE_TRIE_NODES` under `storage_trie_prefix(account_hash)`.

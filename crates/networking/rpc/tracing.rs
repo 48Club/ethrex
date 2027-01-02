@@ -22,10 +22,7 @@ use crate::{
         PARALLEL_BUILD_MIN_TXS, TraceCacheKey, TracerCacheSpec, TxTraceCacheKey, join_json_array,
         map_each_in_order,
     },
-    eth::{
-        RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
-        transaction::simulation_gas_limit_with_cap,
-    },
+    eth::{RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout},
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{

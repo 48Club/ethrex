@@ -211,7 +211,10 @@ impl<'de> Visitor<'de> for AccountOverrideVisitor {
 // transaction object's own `gas` still accepts.
 
 fn parse_u256(s: &str) -> Result<U256, String> {
-    let s = s.strip_prefix("0x").unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| format!("invalid u256: {s}"))?;
     if s.is_empty() || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
         return Err(format!("invalid u256: {s}"));
     }
@@ -219,7 +222,10 @@ fn parse_u256(s: &str) -> Result<U256, String> {
 }
 
 fn parse_u64(s: &str) -> Result<u64, String> {
-    let s = s.strip_prefix("0x").unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .ok_or_else(|| format!("invalid u64: {s}"))?;
     if s.is_empty() || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
         return Err(format!("invalid u64: {s}"));
     }

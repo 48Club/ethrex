@@ -2030,7 +2030,7 @@ mod integration_tests {
         }, "latest"]))
         .await
         .unwrap_err();
-        assert_eq!(error_code(err), -32602);
+        assert_eq!(error_code(err), -38021);
     }
 
     /// Like geth, a call without `validation` may spend its whole gas limit on execution

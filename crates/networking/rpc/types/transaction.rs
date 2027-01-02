@@ -132,12 +132,6 @@ impl RpcTransaction {
         })
     }
 
-    /// Attach the containing block's UNIX timestamp (`"blockTimestamp"`).
-    pub fn with_block_timestamp(mut self, block_timestamp: Option<u64>) -> Self {
-        self.block_timestamp = block_timestamp;
-        self
-    }
-
     /// Attach the containing block's UNIX timestamp and `baseFeePerGas` (for effective `gasPrice`).
     pub fn with_block_context(
         mut self,

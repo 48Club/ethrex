@@ -332,14 +332,6 @@ impl RpcBlock {
 }
 
 impl FullBlockBody {
-    pub fn from_body(
-        body: BlockBody,
-        block_number: BlockNumber,
-        block_hash: BlockHash,
-    ) -> Result<FullBlockBody, RpcErr> {
-        Self::from_body_with_context(body, block_number, block_hash, None, None)
-    }
-
     pub fn from_body_with_context(
         body: BlockBody,
         block_number: BlockNumber,

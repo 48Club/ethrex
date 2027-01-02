@@ -112,7 +112,7 @@ pub use store::{
     MAX_TRIE_NODE_RLP_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MigratingDbState, PersistStats,
     PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT,
     ResumedSnapTrieScan, RocksDbNativeLockGuard, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome,
-    StateView, StorageTrieDiskStatus, Store, StoreConfig, TrieReadContext, TryStateViewOutcome,
+    StateView, Store, StoreConfig, TrieReadContext, TryStateViewOutcome,
     UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem, VerifiedAccountLookup,
     VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem, VerifiedSlotLookup,
     VerifiedStorageOwner, acquire_rocksdb_native_lock_guard, code_cache_size_for,

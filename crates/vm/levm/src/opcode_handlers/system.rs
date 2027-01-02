@@ -1948,7 +1948,6 @@ impl<'a> VM<'a> {
             // capacity BEFORE mutating caller memory, stack, or balance state so the final
             // commit phase after `tracer.exit_context` cannot fail on capacity or bounds and
             // an aborted direct `generic_call` never leaves memory expanded.
-            #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
             let return_unused_gas = ctx_result.is_success()
                 || matches!(&ctx_result.result, TxResult::Revert(err) if err.is_revert_opcode());
             #[expect(clippy::as_conversions, reason = "remaining gas conversion")]

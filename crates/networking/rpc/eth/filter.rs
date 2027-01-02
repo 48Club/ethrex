@@ -19,6 +19,7 @@ use crate::rpc::{FILTER_DURATION, RpcHandler};
 use crate::{
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
+        receipt::RpcLog,
         transaction::RpcTransaction,
     },
     utils::{RpcErr, RpcRequest, parse_json_hex},
@@ -109,6 +110,8 @@ pub enum FilterKind {
 
 /// Maximum number of recent polled blocks tracked per filter to detect Parlia 1-2 block reorgs.
 const MAX_FILTER_REORG_WINDOW: usize = 64;
+/// Maximum number of cached `RpcLog` payloads retained across `recent_blocks` per filter.
+const MAX_RETAINED_LOGS_PER_FILTER: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct PollableFilter {
@@ -120,7 +123,7 @@ pub struct PollableFilter {
     pub last_block_number: BlockNumber,
     /// Recent `(block_number, block_hash, emitted_logs)` ring buffer for detecting canonical
     /// reorgs on `eth_getFilterChanges` (emitting `removed: true` logs and rewinding `from`).
-    pub recent_blocks: VecDeque<(BlockNumber, H256, Vec<Value>)>,
+    pub recent_blocks: VecDeque<(BlockNumber, H256, Vec<RpcLog>)>,
     pub kind: FilterKind,
 }
 
@@ -524,22 +527,27 @@ impl FilterChangesRequest {
             let FilterKind::Logs(filter_data) = &filter.kind else {
                 unreachable!("block and pending transaction filters are handled above")
             };
-            // Detect reorgs in `recent_blocks`, collecting removed logs with `removed: true`
-            // and rewinding `from` to the earliest orphaned height.
+            // Inspect `recent_blocks` non-destructively to detect reorgs, collect `removed: true`
+            // logs, and compute the rewound `from`. Only pop orphaned entries when committing an
+            // early return or after `fetch_logs_for_poll` succeeds so failed/cancelled polls never
+            // lose reorg state.
             let mut from = filter.last_block_number.saturating_add(1);
+            let mut orphaned_count = 0usize;
             let mut removed_logs: Vec<Value> = Vec::new();
-            while let Some(&(num, hash, _)) = filter.recent_blocks.back() {
-                if storage.get_canonical_block_hash_sync(num).ok().flatten() == Some(hash) {
+            for (num, hash, old_logs) in filter.recent_blocks.iter().rev() {
+                if storage.get_canonical_block_hash_sync(*num).ok().flatten() == Some(*hash) {
                     break;
                 }
-                if let Some((orphaned_num, _, old_logs)) = filter.recent_blocks.pop_back() {
-                    from = from.min(orphaned_num);
-                    for mut log_val in old_logs {
-                        if let Some(obj) = log_val.as_object_mut() {
-                            obj.insert("removed".to_string(), Value::Bool(true));
-                        }
-                        removed_logs.push(log_val);
-                    }
+                orphaned_count = orphaned_count.saturating_add(1);
+                from = from.min(*num);
+                for old_log in old_logs {
+                    let mut removed = old_log.clone();
+                    removed.removed = true;
+                    let val = serde_json::to_value(&removed).map_err(|error| {
+                        tracing::error!("Log serialization failed with: {error}");
+                        RpcErr::Internal("Failed to filter logs".to_string())
+                    })?;
+                    removed_logs.push(val);
                 }
             }
             if let BlockIdentifier::Number(from_block) = filter_data.from_block {
@@ -551,6 +559,12 @@ impl FilterChangesRequest {
                     block_num.min(latest_block_num)
                 }
                 _ => {
+                    if orphaned_count > 0 {
+                        for _ in 0..orphaned_count {
+                            filter.recent_blocks.pop_back();
+                        }
+                        filter.last_block_number = from.saturating_sub(1);
+                    }
                     return if removed_logs.is_empty() {
                         Ok(json!([]))
                     } else {
@@ -560,7 +574,15 @@ impl FilterChangesRequest {
             };
             if from > to {
                 // No block was added since the last poll, or the chain has not reached
-                // the filter's `fromBlock` yet.
+                // the filter's `fromBlock` yet. If a reorg rewound the canonical tip, commit
+                // the orphaned pop and rewind `last_block_number` so the next block at `from`
+                // is not permanently skipped.
+                if orphaned_count > 0 {
+                    for _ in 0..orphaned_count {
+                        filter.recent_blocks.pop_back();
+                    }
+                    filter.last_block_number = from.saturating_sub(1);
+                }
                 return if removed_logs.is_empty() {
                     Ok(json!([]))
                 } else {
@@ -575,25 +597,22 @@ impl FilterChangesRequest {
             // poll, so the poll may cover fewer blocks than `from..=to`.
             let (logs, last_reported) =
                 fetch_logs_for_poll(&filter_data, from, to, storage.clone(), limits).await?;
-            let mut log_values = Vec::with_capacity(logs.len());
-            let mut logs_by_block: HashMap<BlockNumber, Vec<Value>> = HashMap::new();
-            for log in &logs {
-                let val = serde_json::to_value(log).map_err(|error| {
-                    tracing::error!("Log filtering request failed with: {error}");
-                    RpcErr::Internal("Failed to filter logs".to_string())
-                })?;
-                if let Some(num_hex) = val.get("blockNumber").and_then(|v| v.as_str())
-                    && let Some(digits) = num_hex.strip_prefix("0x")
-                    && let Ok(num) = u64::from_str_radix(digits, 16)
-                {
-                    logs_by_block.entry(num).or_default().push(val.clone());
-                }
-                log_values.push(val);
-            }
-            let mut new_recent: Vec<(BlockNumber, H256, Vec<Value>)> = Vec::new();
             let window_start = last_reported
                 .saturating_sub((MAX_FILTER_REORG_WINDOW as u64).saturating_sub(1))
                 .max(from);
+            let mut log_values = Vec::with_capacity(logs.len());
+            let mut logs_by_block: HashMap<BlockNumber, Vec<RpcLog>> = HashMap::new();
+            for log in logs {
+                let val = serde_json::to_value(&log).map_err(|error| {
+                    tracing::error!("Log filtering request failed with: {error}");
+                    RpcErr::Internal("Failed to filter logs".to_string())
+                })?;
+                if log.block_number >= window_start {
+                    logs_by_block.entry(log.block_number).or_default().push(log);
+                }
+                log_values.push(val);
+            }
+            let mut new_recent: Vec<(BlockNumber, H256, Vec<RpcLog>)> = Vec::new();
             for number in window_start..=last_reported {
                 if let Ok(Some(hash)) = storage.get_canonical_block_hash_sync(number) {
                     let block_logs = logs_by_block.remove(&number).unwrap_or_default();
@@ -610,12 +629,38 @@ impl FilterChangesRequest {
                 poisoned_guard.into_inner()
             });
             if let Some((_, filter)) = active_filters_guard.get_mut(&self.id) {
-                filter.last_block_number = filter.last_block_number.max(last_reported);
+                if orphaned_count > 0 {
+                    while let Some(&(num, hash, _)) = filter.recent_blocks.back() {
+                        if storage.get_canonical_block_hash_sync(num).ok().flatten() == Some(hash) {
+                            break;
+                        }
+                        filter.recent_blocks.pop_back();
+                    }
+                    filter.last_block_number = last_reported;
+                } else {
+                    filter.last_block_number = filter.last_block_number.max(last_reported);
+                }
                 for entry in new_recent {
                     if filter.recent_blocks.len() >= MAX_FILTER_REORG_WINDOW {
                         filter.recent_blocks.pop_front();
                     }
                     filter.recent_blocks.push_back(entry);
+                }
+                let mut total_logs: usize = filter
+                    .recent_blocks
+                    .iter()
+                    .map(|(_, _, l)| l.len())
+                    .sum();
+                if total_logs > MAX_RETAINED_LOGS_PER_FILTER {
+                    for (_, _, cached_logs) in filter.recent_blocks.iter_mut() {
+                        if total_logs <= MAX_RETAINED_LOGS_PER_FILTER {
+                            break;
+                        }
+                        if !cached_logs.is_empty() {
+                            total_logs = total_logs.saturating_sub(cached_logs.len());
+                            cached_logs.clear();
+                        }
+                    }
                 }
             }
             drop(active_filters_guard);

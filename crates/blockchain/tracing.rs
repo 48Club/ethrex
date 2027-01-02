@@ -138,6 +138,9 @@ impl Blockchain {
             .await?;
         // Run the block until the transaction we want to trace
         vm.rerun_block(&block, Some(tx_index))?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            vm.prepare_replay_tx(&block.header, tx)?;
+        }
         // Block-absolute log index base: logs emitted by the preceding txs (geth's `logSize`).
         let log_index_base = self.log_index_base(block_hash, tx_index, with_log).await?;
         // Trace the transaction
@@ -223,10 +226,17 @@ impl Blockchain {
         // fresh cache over that state, so the accounts the earlier transactions loaded do
         // not show up as accounts this one touched.
         replay.rerun_block(&block, Some(tx_index))?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            replay.prepare_replay_tx(&block.header, tx)?;
+        }
+        let custom_precompiles = replay.db.custom_precompiles.clone();
+        let bad_shared_storage_cache = replay.db.bad_shared_storage_cache.clone();
         let mut vm = self.new_evm(ReplayedVmDatabase::new(
             base_db,
             replay.get_state_transitions()?,
         ))?;
+        vm.db.custom_precompiles = custom_precompiles;
+        vm.db.bad_shared_storage_cache = bad_shared_storage_cache;
         drop(replay);
         timeout_trace_operation(timeout, move || {
             vm.trace_tx_prestate(&block, tx_index, diff_mode, include_empty)
@@ -289,6 +299,9 @@ impl Blockchain {
             .rebuild_parent_state(block.header.parent_hash, reexec)
             .await?;
         vm.rerun_block(&block, Some(tx_index))?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            vm.prepare_replay_tx(&block.header, tx)?;
+        }
         timeout_trace_operation(timeout, move || vm.trace_tx_opcodes(&block, tx_index, cfg)).await
     }
 
@@ -622,6 +635,9 @@ impl Blockchain {
         let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
         let (mut vm, _) = self.replay_parents(parents, cancel)?;
         vm.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            vm.prepare_replay_tx(&block.header, tx)?;
+        }
         Ok(vm.trace_tx_calls_with_cancel(
             block,
             tx_index,
@@ -649,10 +665,17 @@ impl Blockchain {
         let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
         let (mut replay, base_db) = self.replay_parents(parents, cancel)?;
         replay.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            replay.prepare_replay_tx(&block.header, tx)?;
+        }
+        let custom_precompiles = replay.db.custom_precompiles.clone();
+        let bad_shared_storage_cache = replay.db.bad_shared_storage_cache.clone();
         let mut vm = self.new_evm(ReplayedVmDatabase::new(
             base_db,
             replay.get_state_transitions()?,
         ))?;
+        vm.db.custom_precompiles = custom_precompiles;
+        vm.db.bad_shared_storage_cache = bad_shared_storage_cache;
         drop(replay);
         Ok(vm.trace_tx_prestate_with_cancel(block, tx_index, diff_mode, include_empty, cancel)?)
     }
@@ -670,6 +693,9 @@ impl Blockchain {
         let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(&check);
         let (mut vm, _) = self.replay_parents(parents, cancel)?;
         vm.rerun_block_with_cancel(block, Some(tx_index), cancel)?;
+        if let Some(tx) = block.body.transactions.get(tx_index) {
+            vm.prepare_replay_tx(&block.header, tx)?;
+        }
         Ok(vm.trace_tx_opcodes_with_cancel(block, tx_index, cfg, cancel)?)
     }
 
@@ -833,6 +859,7 @@ fn trace_block_prestate_isolated(
     // The block's system calls, which run before its first transaction.
     replay.rerun_block_with_cancel(block, Some(0), cancel)?;
     let custom_precompiles = replay.db.custom_precompiles.clone();
+    let bad_shared_storage_cache = replay.db.bad_shared_storage_cache.clone();
     let mut state = ReplayedVmDatabase::new(base_db, replay.get_state_transitions()?);
     drop(replay);
     let mut traces = Vec::with_capacity(block.body.transactions.len());
@@ -843,6 +870,10 @@ fn trace_block_prestate_isolated(
         if custom_precompiles.is_some() {
             let mut prep_vm = new_evm(blockchain_type, state.clone())?;
             prep_vm.db.custom_precompiles.clone_from(&custom_precompiles);
+            prep_vm
+                .db
+                .bad_shared_storage_cache
+                .clone_from(&bad_shared_storage_cache);
             let changed = prep_vm.prepare_replay_tx(&block.header, tx)?;
             let prep_updates = if changed {
                 prep_vm.get_state_transitions()?
@@ -856,6 +887,9 @@ fn trace_block_prestate_isolated(
         }
         let mut vm = new_evm(blockchain_type, state.clone())?;
         vm.db.custom_precompiles.clone_from(&custom_precompiles);
+        vm.db
+            .bad_shared_storage_cache
+            .clone_from(&bad_shared_storage_cache);
         let trace =
             vm.trace_tx_prestate_with_cancel(block, index, diff_mode, include_empty, cancel)?;
         let updates = vm.get_state_transitions()?;

@@ -123,16 +123,28 @@ pub struct AccessListResult {
 }
 
 fn parse_call_tx_object(raw: &RawValue) -> Result<GenericTransaction, RpcErr> {
-    let val: Value = serde_json::from_str(raw.get())?;
-    if let Some(obj) = val.as_object() {
-        let has_gas_price = obj.get("gasPrice").is_some_and(|v| !v.is_null());
-        let has_max_fee = obj.get("maxFeePerGas").is_some_and(|v| !v.is_null());
-        let has_tip = obj.get("maxPriorityFeePerGas").is_some_and(|v| !v.is_null());
-        if has_gas_price && (has_max_fee || has_tip) {
-            return Err(RpcErr::InvalidParams(
-                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".to_owned(),
-            ));
-        }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawCallFeeProbe<'a> {
+        #[serde(borrow)]
+        gas_price: Option<&'a RawValue>,
+        #[serde(borrow)]
+        max_fee_per_gas: Option<&'a RawValue>,
+        #[serde(borrow)]
+        max_priority_fee_per_gas: Option<&'a RawValue>,
+    }
+    let probe: RawCallFeeProbe<'_> = serde_json::from_str(raw.get())?;
+    let has_gas_price = probe.gas_price.is_some_and(|v| v.get().trim() != "null");
+    let has_max_fee = probe
+        .max_fee_per_gas
+        .is_some_and(|v| v.get().trim() != "null");
+    let has_tip = probe
+        .max_priority_fee_per_gas
+        .is_some_and(|v| v.get().trim() != "null");
+    if has_gas_price && (has_max_fee || has_tip) {
+        return Err(RpcErr::InvalidParams(
+            "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".to_owned(),
+        ));
     }
     serde_json::from_str(raw.get()).map_err(Into::into)
 }
@@ -582,10 +594,10 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
         );
-        let block_number = match context.storage.get_block_number(self.block).await? {
-            Some(number) => number,
-            _ => return Ok(None),
+        let Some(header) = context.storage.get_block_header_by_hash(self.block)? else {
+            return Ok(None);
         };
+        let block_number = header.number;
         let Some(tx) = transaction_of_block(
             &context.storage,
             block_number,
@@ -596,17 +608,13 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
         else {
             return Ok(None);
         };
-        let (block_timestamp, base_fee) = context
-            .storage
-            .get_block_header_by_hash(self.block)?
-            .map_or((None, None), |h| (Some(h.timestamp), h.base_fee_per_gas));
         let tx = RpcTransaction::build(
             tx,
             Some(block_number),
             Some(self.block),
             Some(self.transaction_index),
         )?
-        .with_block_context(block_timestamp, base_fee);
+        .with_block_context(Some(header.timestamp), header.base_fee_per_gas);
         Ok(Some(tx))
     }
 }
@@ -1583,16 +1591,6 @@ pub(crate) fn cap_simulation_gas(gas: u64, rpc_gas_cap: u64) -> u64 {
 /// per-transaction allowance for the block, never above the node's RPC gas cap. Every
 /// simulation RPC goes through this, so a request cannot buy an unbounded amount of memory
 /// (operand padding, memory expansion) by asking for an unbounded amount of gas.
-#[allow(dead_code)]
-pub(crate) fn simulation_gas_limit(
-    requested: Option<u64>,
-    header: &BlockHeader,
-    fork: Fork,
-    rpc_gas_cap: u64,
-) -> u64 {
-    simulation_gas_limit_with_cap(requested, header, fork, rpc_gas_cap, true)
-}
-
 pub(crate) fn simulation_gas_limit_with_cap(
     requested: Option<u64>,
     header: &BlockHeader,
@@ -1743,15 +1741,21 @@ impl TypedRpcHandler for SendRawTransactionRequest {
         // propagated to peers. P2P-received txs continue to use the
         // non-local methods elsewhere.
         let hash = if let SendRawTransactionRequest::EIP4844(wrapped_blob_tx) = self {
-            if let Some(ext) = &context.blockchain.options.chain_extension {
+            let blob_tx = if let Some(ext) = &context.blockchain.options.chain_extension {
                 let tx_check = Transaction::EIP4844Transaction(wrapped_blob_tx.tx.clone());
                 ext.validate_rpc_transaction(&tx_check)
                     .map_err(RpcErr::ServerError)?;
-            }
+                match tx_check {
+                    Transaction::EIP4844Transaction(inner) => inner,
+                    _ => unreachable!("constructed EIP4844Transaction"),
+                }
+            } else {
+                wrapped_blob_tx.tx.clone()
+            };
             context
                 .blockchain
                 .add_local_blob_transaction_to_pool(
-                    wrapped_blob_tx.tx.clone(),
+                    blob_tx,
                     wrapped_blob_tx.blobs_bundle.clone(),
                 )
                 .await

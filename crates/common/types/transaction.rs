@@ -5298,6 +5298,11 @@ mod serde_impl {
             .strip_prefix("0x")
             .or_else(|| s.strip_prefix("0X"))
             .ok_or_else(|| D::Error::custom(format!("Failed to deserialize hex value {s}")))?;
+        if digits.is_empty() || digits.starts_with('+') {
+            return Err(D::Error::custom(format!(
+                "Failed to deserialize hex value {s}"
+            )));
+        }
         let tx_num = u8::from_str_radix(digits, 16)
             .map_err(|_| D::Error::custom(format!("Failed to deserialize hex value {s}")))?;
         Ok(TxType::from_u8(tx_num).unwrap_or_default())

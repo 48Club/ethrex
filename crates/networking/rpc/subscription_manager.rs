@@ -290,9 +290,7 @@ impl SubscriptionManager {
         }
         self.log_subscribers
             .retain(|_, (sender, _)| !sender.is_closed());
-        if !self.log_subscribers.is_empty() {
-            let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
-        }
+        let _ = self.logs.send(LogsCommand::NewHead(Box::new(header)));
     }
 
     #[send_handler]
@@ -572,11 +570,13 @@ impl SubscriptionManager {
             && header.number > 0
         {
             const MAX_NEW_HEADS_BACKFILL: usize = 64;
+            let prev_ancestors =
+                collect_recent_ancestors(&self.store, prev_hash, MAX_NEW_HEADS_BACKFILL);
             let mut missing_desc: Vec<BlockHeader> = Vec::new();
             let mut cursor_hash = header.parent_hash;
             let mut connected = false;
             for _ in 0..MAX_NEW_HEADS_BACKFILL {
-                if anc_is_common_ancestor(&self.store, cursor_hash, prev_hash) {
+                if prev_ancestors.contains(&cursor_hash) {
                     connected = true;
                     break;
                 }
@@ -671,21 +671,24 @@ async fn serve_log_subscriptions(store: Store, mut commands: mpsc::UnboundedRece
     }
 }
 
-fn anc_is_common_ancestor(store: &Store, target_hash: H256, prev_hash: H256) -> bool {
-    let mut cur_hash = prev_hash;
-    for _ in 0..=64 {
-        if cur_hash == target_hash {
-            return true;
-        }
+fn collect_recent_ancestors(
+    store: &Store,
+    start_hash: H256,
+    max_depth: usize,
+) -> std::collections::HashSet<H256> {
+    let mut ancestors = std::collections::HashSet::with_capacity(max_depth.saturating_add(1));
+    let mut cur_hash = start_hash;
+    for _ in 0..=max_depth {
+        ancestors.insert(cur_hash);
         let Ok(Some(h)) = store.get_block_header_by_hash(cur_hash) else {
-            return false;
+            break;
         };
         if h.number == 0 {
-            return false;
+            break;
         }
         cur_hash = h.parent_hash;
     }
-    false
+    ancestors
 }
 
 struct LogsNotifier {

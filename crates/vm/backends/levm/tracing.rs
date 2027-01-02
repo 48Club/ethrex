@@ -575,25 +575,16 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
-            if let Some(custom) = db.custom_precompiles.clone() {
-                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
-            }
-            let mut env = Self::setup_env_with_config(
+            let env = Self::prepare_block_trace_tx_env(
+                db,
+                &block.header,
                 tx,
                 sender,
-                &block.header,
                 config,
                 chain_id,
                 vm_type,
                 base_blob_fee,
             )?;
-            if let Some(custom) = db.custom_precompiles.as_deref() {
-                let tx_to = match tx.to() {
-                    ethrex_common::types::TxKind::Call(a) => Some(a),
-                    ethrex_common::types::TxKind::Create => None,
-                };
-                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
-            }
             let (trace, next_log_index) = Self::run_call_trace(
                 db,
                 env,
@@ -615,6 +606,38 @@ impl LEVM {
         Ok(traces)
     }
 
+    fn prepare_block_trace_tx_env(
+        db: &mut GeneralizedDatabase,
+        header: &BlockHeader,
+        tx: &Transaction,
+        sender: Address,
+        config: EVMConfig,
+        chain_id: u64,
+        vm_type: VMType,
+        base_blob_fee: Option<U256>,
+    ) -> Result<Environment, EvmError> {
+        if let Some(custom) = db.custom_precompiles.clone() {
+            custom.on_before_replay_tx(db, header, tx, sender)?;
+        }
+        let mut env = Self::setup_env_with_config(
+            tx,
+            sender,
+            header,
+            config,
+            chain_id,
+            vm_type,
+            base_blob_fee,
+        )?;
+        if let Some(custom) = db.custom_precompiles.as_deref() {
+            let tx_to = match tx.to() {
+                ethrex_common::types::TxKind::Call(a) => Some(a),
+                ethrex_common::types::TxKind::Create => None,
+            };
+            custom.configure_environment(&mut env, header, Some(tx), tx_to, true)?;
+        }
+        Ok(env)
+    }
+
     /// Traces every transaction in `block` with the prestateTracer. See
     /// [`Self::trace_block_calls`] for the state/config-reuse semantics.
     pub fn trace_block_prestate(
@@ -633,25 +656,16 @@ impl LEVM {
             .get_transactions_with_sender(crypto)
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
-            if let Some(custom) = db.custom_precompiles.clone() {
-                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
-            }
-            let mut env = Self::setup_env_with_config(
+            let env = Self::prepare_block_trace_tx_env(
+                db,
+                &block.header,
                 tx,
                 sender,
-                &block.header,
                 config,
                 chain_id,
                 vm_type,
                 base_blob_fee,
             )?;
-            if let Some(custom) = db.custom_precompiles.as_deref() {
-                let tx_to = match tx.to() {
-                    ethrex_common::types::TxKind::Call(a) => Some(a),
-                    ethrex_common::types::TxKind::Create => None,
-                };
-                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
-            }
             let trace = Self::run_prestate_trace(
                 db,
                 env,
@@ -701,25 +715,16 @@ impl LEVM {
             .map_err(|e| EvmError::Transaction(e.to_string()))?
         {
             check_cancel(cancel)?;
-            if let Some(custom) = db.custom_precompiles.clone() {
-                custom.on_before_replay_tx(db, &block.header, tx, sender)?;
-            }
-            let mut env = Self::setup_env_with_config(
+            let env = Self::prepare_block_trace_tx_env(
+                db,
+                &block.header,
                 tx,
                 sender,
-                &block.header,
                 config,
                 chain_id,
                 vm_type,
                 base_blob_fee,
             )?;
-            if let Some(custom) = db.custom_precompiles.as_deref() {
-                let tx_to = match tx.to() {
-                    ethrex_common::types::TxKind::Call(a) => Some(a),
-                    ethrex_common::types::TxKind::Create => None,
-                };
-                custom.configure_environment(&mut env, &block.header, Some(tx), tx_to, true)?;
-            }
             let trace = Self::run_opcode_trace(db, env, tx, cfg.clone(), vm_type, crypto, cancel)?;
             traces.push((tx.hash(crypto), trace));
         }

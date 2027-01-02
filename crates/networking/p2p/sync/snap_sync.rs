@@ -6936,7 +6936,10 @@ async fn snap1_download_and_heal(
                 .mega_healed_accounts
                 .iter()
                 .copied()
-                .filter(|acct| !bulk_escalated_mega.contains(acct))
+                .filter(|acct| {
+                    storage_accounts.healed_accounts.contains(acct)
+                        && !bulk_escalated_mega.contains(acct)
+                })
                 .collect();
             if !to_escalate.is_empty() {
                 info!(
@@ -7201,6 +7204,7 @@ async fn run_rocksdb_storage_ranges_until_drained(
 /// Returns `Ok(true)` ONLY when the pivot became stale during the bulk wave (requiring a pivot
 /// refresh); otherwise falls straight through to `heal_storage_trie_with_cursor` on the same
 /// fresh pivot!
+#[allow(clippy::too_many_arguments)]
 async fn route_rocksdb_empty_healed_to_bulk_ranges(
     peers: &mut PeerHandler,
     state_store: &Store,
@@ -7282,6 +7286,7 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
     for acc in retire_empty {
         storage_accounts.healed_accounts.remove(&acc);
         storage_accounts.incomplete_bulk_accounts.remove(&acc);
+        storage_accounts.mega_healed_accounts.remove(&acc);
         storage_accounts.verified_storage_roots.remove(&acc);
         saved_intervals.remove(&acc);
         pruned_count = pruned_count.saturating_add(1);
@@ -7293,6 +7298,7 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
         if storage_accounts.is_verified_for_root(acc, sroot) {
             storage_accounts.healed_accounts.remove(&acc);
             storage_accounts.incomplete_bulk_accounts.remove(&acc);
+            storage_accounts.mega_healed_accounts.remove(&acc);
             saved_intervals.remove(&acc);
             storage_accounts.record_reused_storage();
             reused_count = reused_count.saturating_add(1);
@@ -7319,6 +7325,7 @@ async fn route_rocksdb_empty_healed_to_bulk_ranges(
             if is_complete {
                 storage_accounts.healed_accounts.remove(&acc);
                 storage_accounts.incomplete_bulk_accounts.remove(&acc);
+                storage_accounts.mega_healed_accounts.remove(&acc);
                 saved_intervals.remove(&acc);
                 storage_accounts.verified_storage_roots.insert(acc, sroot);
                 storage_accounts.record_reused_storage();
