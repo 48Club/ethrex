@@ -1007,6 +1007,10 @@ impl RpcApiContext {
 pub type CustomRpcFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<Value, RpcErr>>> + Send + 'a>>;
 
+/// Boxed future returned by [`CustomRpcHandler::handle_raw`].
+pub type CustomRpcRawFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Result<bytes::Bytes, RpcErr>>> + Send + 'a>>;
+
 /// Extension hook allowing downstream clients (such as `ethrex-bsc`) to intercept, enrich,
 /// or add custom JSON-RPC namespaces (`parlia_*`, `miner_*`, BSC `eth_*` extensions, etc.)
 /// before built-in dispatch.
@@ -1032,6 +1036,16 @@ pub trait CustomRpcHandler: Send + Sync {
         req: &'a RpcRequest,
         context: &'a RpcApiContext,
     ) -> CustomRpcFuture<'a>;
+
+    /// Optional async fast-path returning pre-serialized JSON result bytes (`RpcOutput::Raw`),
+    /// preserving lossless large/signed integer formatting across async `spawn_blocking` handlers.
+    fn handle_raw<'a>(
+        &'a self,
+        _req: &'a RpcRequest,
+        _context: &'a RpcApiContext,
+    ) -> CustomRpcRawFuture<'a> {
+        Box::pin(std::future::ready(None))
+    }
 
     /// Optional separate namespace allowlist for WebSocket connections (`--ws.api`).
     /// When `None`, WebSocket connections inherit `RpcApiContext::allowed_namespaces`.
@@ -1796,7 +1810,7 @@ pub async fn bind_api(
         jwt_secret,
         shared_local_node,
         syncer,
-        peer_handler,
+        Some(peer_handler),
         client_version,
         log_filter_handler,
         gas_ceil,
@@ -1825,7 +1839,7 @@ pub async fn bind_api_with_custom_handler(
     jwt_secret: Bytes,
     shared_local_node: SharedLocalNode,
     syncer: SyncManager,
-    peer_handler: PeerHandler,
+    peer_handler: Option<PeerHandler>,
     client_version: ClientVersion,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
     gas_ceil: u64,
@@ -1901,7 +1915,7 @@ pub async fn bind_api_with_listeners(
         jwt_secret,
         shared_local_node,
         syncer,
-        peer_handler,
+        Some(peer_handler),
         client_version,
         log_filter_handler,
         gas_ceil,
@@ -1929,7 +1943,7 @@ async fn bind_api_inner(
     jwt_secret: Bytes,
     shared_local_node: SharedLocalNode,
     syncer: SyncManager,
-    peer_handler: PeerHandler,
+    peer_handler: Option<PeerHandler>,
     client_version: ClientVersion,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
     gas_ceil: u64,
@@ -1970,7 +1984,7 @@ async fn bind_api_inner(
         blockchain,
         active_filters: active_filters.clone(),
         syncer: Some(Arc::new(syncer)),
-        peer_handler: Some(peer_handler),
+        peer_handler,
         node_data: NodeData {
             jwt_secret,
             shared_local_node,
@@ -3986,10 +4000,14 @@ fn is_order_sensitive(method: &str) -> bool {
     matches!(
         method,
         "eth_sendRawTransaction"
+            | "eth_sendRawTransactionSync"
+            | "eth_sendRawTransactionConditional"
             | "eth_sendTransaction"
             | "eth_newFilter"
             | "eth_newBlockFilter"
             | "eth_newPendingTransactionFilter"
+            | "eth_newVotesFilter"
+            | "eth_newFinalizedHeaderFilter"
             | "eth_uninstallFilter"
             | "eth_getFilterChanges"
             | "eth_getFilterLogs"
@@ -4012,6 +4030,11 @@ fn runs_evm(method: &str) -> bool {
             | "eth_createAccessList"
             | "eth_callBundle"
             | "eth_simulateV1"
+            | "eth_getDiffAccounts"
+            | "eth_getDiffAccountsWithScope"
+            | "eth_getCAS20TokenInfo"
+            | "eth_getCAS20TokenInfoBatch"
+            | "eth_fillTransaction"
             | "debug_traceCall"
             | "debug_traceTransaction"
             | "debug_traceBlockByNumber"
@@ -4737,7 +4760,7 @@ where
         RpcRequestWrapper::Single(req) => {
             let resp =
                 process_ws_request(req, context, out_tx, subscription_ids, route_request).await?;
-            Some(resp.to_string())
+            resp.into_string()
         }
         RpcRequestWrapper::Multiple(reqs) => {
             let mut responses = Vec::with_capacity(reqs.len());
@@ -4751,7 +4774,7 @@ where
             if responses.is_empty() {
                 None
             } else {
-                serde_json::to_string(&responses).ok()
+                String::from_utf8(write_batch(responses)).ok()
             }
         }
     }
@@ -4763,7 +4786,7 @@ async fn process_ws_request<S, F, Fut, O, E>(
     out_tx: &S,
     subscription_ids: &mut Vec<String>,
     route_request: &F,
-) -> Option<Value>
+) -> Option<ResponseBytes>
 where
     S: NotificationSinks + ?Sized,
     F: Fn(RpcRequest) -> Fut,
@@ -4778,34 +4801,24 @@ where
             // a node started with e.g. `--http.api web3` would still expose
             // `eth_subscribe("newHeads")` over WS.
             if !context.allowed_namespaces.contains(&RpcNamespace::Eth) {
-                let err: Result<Value, RpcErr> =
+                let err: Result<RpcOutput, RpcErr> =
                     Err(namespace_not_enabled(&req.method, RpcNamespace::Eth));
-                return rpc_response(req.id, err).ok();
+                return Some(response_parts(&req.id, err));
             }
             let result = if req.method == "eth_subscribe" {
                 handle_eth_subscribe(&req, context, out_tx, subscription_ids).await
             } else {
                 handle_eth_unsubscribe(&req, context, subscription_ids).await
             };
-            rpc_response(req.id, result).ok()
+            Some(response_parts(&req.id, result.map(RpcOutput::Value)))
         }
         _ => {
             let id = req.id.clone();
-            let res = match route_request(req).await {
-                Ok(output) => output_into_value(output.into()),
+            let res: Result<RpcOutput, RpcErrorMetadata> = match route_request(req).await {
+                Ok(output) => Ok(output.into()),
                 Err(err) => Err(err.into()),
             };
-            rpc_response(id, res).ok()
-        }
-    }
-}
-
-/// A method's output as a JSON tree.
-fn output_into_value(output: RpcOutput) -> Result<Value, RpcErrorMetadata> {
-    match output {
-        RpcOutput::Value(value) => Ok(value),
-        RpcOutput::Raw(raw) => {
-            serde_json::from_slice(&raw).map_err(|error| RpcErr::Internal(error.to_string()).into())
+            Some(response_parts(&id, res))
         }
     }
 }
@@ -5168,10 +5181,14 @@ pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Resu
             let raw = res?;
             return serde_json::from_slice(&raw).map_err(RpcErr::from);
         }
-        if custom.may_intercept_async(&req.method)
-            && let Some(res) = custom.handle(req, &context).await
-        {
-            return res;
+        if custom.may_intercept_async(&req.method) {
+            if let Some(res) = custom.handle_raw(req, &context).await {
+                let raw = res?;
+                return serde_json::from_slice(&raw).map_err(RpcErr::from);
+            }
+            if let Some(res) = custom.handle(req, &context).await {
+                return res;
+            }
         }
     }
     map_public_namespace(namespace, req, context).await
@@ -5212,10 +5229,13 @@ pub(crate) async fn dispatch_public_request(
         if let Some(res) = custom.handle_raw_sync(req, context) {
             return res.map(RpcOutput::Raw);
         }
-        if custom.may_intercept_async(&req.method)
-            && let Some(res) = custom.handle(req, context).await
-        {
-            return res.map(RpcOutput::Value);
+        if custom.may_intercept_async(&req.method) {
+            if let Some(res) = custom.handle_raw(req, context).await {
+                return res.map(RpcOutput::Raw);
+            }
+            if let Some(res) = custom.handle(req, context).await {
+                return res.map(RpcOutput::Value);
+            }
         }
     }
     dispatch_builtin_public_request(req, context).await
@@ -5756,9 +5776,21 @@ pub async fn map_admin_requests(
     }
 }
 
+fn ensure_no_params(req: &RpcRequest) -> Result<(), RpcErr> {
+    if req.params.as_deref().is_some_and(|p| !p.is_empty()) {
+        return Err(RpcErr::BadParams(
+            "too many arguments, want at most 0".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn map_web3_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
-        "web3_clientVersion" => Ok(Value::String(context.node_data.client_version.to_string())),
+        "web3_clientVersion" => {
+            ensure_no_params(req)?;
+            Ok(Value::String(context.node_data.client_version.to_string()))
+        }
         "web3_sha3" => web3_sha3(req),
         unknown_web3_method => Err(RpcErr::MethodNotFound(unknown_web3_method.to_owned())),
     }
@@ -5786,9 +5818,18 @@ fn web3_sha3(req: &RpcRequest) -> Result<Value, RpcErr> {
 
 pub async fn map_net_requests(req: &RpcRequest, contex: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
-        "net_version" => net::version(req, contex),
-        "net_listening" => net::listening(req, contex),
-        "net_peerCount" => net::peer_count(req, contex).await,
+        "net_version" => {
+            ensure_no_params(req)?;
+            net::version(req, contex)
+        }
+        "net_listening" => {
+            ensure_no_params(req)?;
+            net::listening(req, contex)
+        }
+        "net_peerCount" => {
+            ensure_no_params(req)?;
+            net::peer_count(req, contex).await
+        }
         unknown_net_method => Err(RpcErr::MethodNotFound(unknown_net_method.to_owned())),
     }
 }
@@ -6233,14 +6274,19 @@ mod tests {
             addr: "127.0.0.1:0".parse().unwrap(),
             subscription_manager: SubscriptionManager::spawn(storage),
         });
-        let response = process_ws_request(
-            request("eth_subscribe", r#"["syncing"]"#),
-            &no_syncer,
-            &out_tx,
-            &mut subscription_ids,
-            &route_request,
+        let response: Value = serde_json::from_str(
+            &process_ws_request(
+                request("eth_subscribe", r#"["syncing"]"#),
+                &no_syncer,
+                &out_tx,
+                &mut subscription_ids,
+                &route_request,
+            )
+            .await
+            .unwrap()
+            .into_string()
+            .unwrap(),
         )
-        .await
         .unwrap();
         assert!(response.get("error").is_some(), "{response}");
 
@@ -6259,14 +6305,19 @@ mod tests {
         );
 
         let mut subscribe = async |out_tx: &tokio::sync::mpsc::Sender<String>| -> Value {
-            let response = process_ws_request(
-                request("eth_subscribe", r#"["syncing"]"#),
-                &context,
-                out_tx,
-                &mut subscription_ids,
-                &route_request,
+            let response: Value = serde_json::from_str(
+                &process_ws_request(
+                    request("eth_subscribe", r#"["syncing"]"#),
+                    &context,
+                    out_tx,
+                    &mut subscription_ids,
+                    &route_request,
+                )
+                .await
+                .unwrap()
+                .into_string()
+                .unwrap(),
             )
-            .await
             .unwrap();
             assert!(response["result"].is_string(), "{response}");
             response["result"].clone()
@@ -6338,14 +6389,19 @@ mod tests {
         assert_eq!(next_result(&mut out_rx, &id).await, Value::Bool(false));
         assert!(out_rx.try_recv().is_err());
 
-        let response = process_ws_request(
-            request("eth_unsubscribe", &format!("[{id}]")),
-            &context,
-            &out_tx,
-            &mut subscription_ids,
-            &route_request,
+        let response: Value = serde_json::from_str(
+            &process_ws_request(
+                request("eth_unsubscribe", &format!("[{id}]")),
+                &context,
+                &out_tx,
+                &mut subscription_ids,
+                &route_request,
+            )
+            .await
+            .unwrap()
+            .into_string()
+            .unwrap(),
         )
-        .await
         .unwrap();
         assert_eq!(response["result"], true, "{response}");
         cancel_token.cancel();
@@ -6384,7 +6440,7 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","method":"eth_subscribe","params":{params},"id":1}}"#
             ))
             .unwrap();
-            process_ws_request(
+            let raw = process_ws_request(
                 request,
                 &context,
                 out_tx,
@@ -6393,6 +6449,9 @@ mod tests {
             )
             .await
             .unwrap()
+            .into_string()
+            .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
         };
 
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(16);
@@ -6541,7 +6600,7 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","method":"eth_subscribe","params":{params},"id":1}}"#
             ))
             .unwrap();
-            process_ws_request(
+            let raw = process_ws_request(
                 request,
                 &context,
                 &out_tx,
@@ -6550,6 +6609,9 @@ mod tests {
             )
             .await
             .unwrap()
+            .into_string()
+            .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
         };
 
         for refused in [
@@ -6687,7 +6749,7 @@ mod tests {
             Ok::<Value, RpcErr>(Value::Null)
         };
 
-        let response = process_ws_request(
+        let raw = process_ws_request(
             request,
             &context,
             &out_tx,
@@ -6695,7 +6757,10 @@ mod tests {
             &route_request,
         )
         .await
-        .expect("process_ws_request should return an error response");
+        .expect("process_ws_request should return an error response")
+        .into_string()
+        .expect("valid UTF-8");
+        let response: Value = serde_json::from_str(&raw).expect("valid JSON");
 
         let err = response.get("error").expect("expected error field");
         assert_eq!(
@@ -10475,5 +10540,58 @@ mod tests {
         assert_eq!(removed, Value::Bool(true));
         assert!(sub_ids.is_empty());
         assert_eq!(unsub_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn handle_ws_wrapper_preserves_large_signed_raw_value_in_single_and_batch() {
+        let storage = crate::test_utils::setup_store().await;
+        let mut ctx = default_context_with_storage(storage).await;
+        ctx.allowed_namespaces = Arc::new(HashSet::from([RpcNamespace::Eth]));
+        let (heads_tx, _heads_rx) = tokio::sync::mpsc::channel(4);
+        let (others_tx, _others_rx) = tokio::sync::mpsc::channel(4);
+        struct TestSinks {
+            heads: tokio::sync::mpsc::Sender<String>,
+            others: tokio::sync::mpsc::Sender<String>,
+        }
+        impl NotificationSinks for TestSinks {
+            fn new_heads(&self) -> &tokio::sync::mpsc::Sender<String> {
+                &self.heads
+            }
+            fn others(&self) -> &tokio::sync::mpsc::Sender<String> {
+                &self.others
+            }
+        }
+        let sinks = TestSinks {
+            heads: heads_tx,
+            others: others_tx,
+        };
+        let mut sub_ids = Vec::new();
+        let route = |_req: RpcRequest| async {
+            Ok::<RpcOutput, RpcErr>(RpcOutput::Raw(Bytes::from_static(
+                br#"{"delta":-10000000000000000000}"#,
+            )))
+        };
+
+        let single = handle_ws_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_getDiffAccountsWithScope","params":[]}"#,
+            &ctx,
+            &sinks,
+            &mut sub_ids,
+            &route,
+        )
+        .await
+        .expect("single ws response");
+        assert!(single.contains(r#""delta":-10000000000000000000"#), "{single}");
+
+        let batch = handle_ws_request(
+            r#"[{"jsonrpc":"2.0","id":2,"method":"eth_getDiffAccountsWithScope","params":[]},{"jsonrpc":"2.0","id":3,"method":"eth_getDiffAccountsWithScope","params":[]}]"#,
+            &ctx,
+            &sinks,
+            &mut sub_ids,
+            &route,
+        )
+        .await
+        .expect("batch ws response");
+        assert!(batch.contains(r#""delta":-10000000000000000000"#), "{batch}");
     }
 }

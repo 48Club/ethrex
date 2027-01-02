@@ -1380,7 +1380,7 @@ impl<'a> VM<'a> {
         // target access into `accessed_accounts` for the BAL pure-access checklist.
         // `is_account_alive` == exists && non-empty; a nonexistent target reads as an
         // empty account, so `!is_empty()` is exactly `is_account_alive`.
-        let target_alive = !self.get_account_mut(new_address)?.is_empty();
+        let target_alive = !self.db.get_account(new_address)?.is_empty();
 
         // EIP-8037 (Amsterdam+): charge the NEW_ACCOUNT state gas only when the
         // target leaf does not yet exist (`new_account_charged = !target_alive`).
@@ -1416,7 +1416,7 @@ impl<'a> VM<'a> {
 
         // Deployment will fail (consuming all gas) if the contract already exists or if BSC
         // prohibits executing a frame whose `contract.address` is `block.coinbase`.
-        let new_account = self.get_account_mut(new_address)?;
+        let new_account = self.db.get_account(new_address)?;
         if new_account.create_would_collide()
             || (self.env.prohibit_coinbase_execution && new_address == self.env.coinbase)
         {

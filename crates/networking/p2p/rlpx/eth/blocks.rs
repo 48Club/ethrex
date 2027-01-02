@@ -361,12 +361,17 @@ pub const BLOCK_BODY_LIMIT: usize = 1024;
 /// for `GetBlockBodies` responses served to peers.
 pub const BLOCK_BODIES_SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Maximum byte size accepted for raw RLP-encoded BSC blob sidecars carried in
+/// `BlockBodies` or `NewBlock` packets (6 blobs * 131 KiB + overhead, with margin).
+const MAX_RAW_SIDECARS_BYTES: usize = 10 * 1024 * 1024;
+
 /// The bodies of a response to a [`GetBlockBodies`], whose message stays within
 /// [`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`].
 struct BodiesResponse {
     id_len: usize,
     payload_len: usize,
     bodies: Vec<BlockBody>,
+    raw_sidecars: Vec<Option<ethrex_common::Bytes>>,
 }
 
 impl BodiesResponse {
@@ -375,19 +380,34 @@ impl BodiesResponse {
             id_len: id.length(),
             payload_len: 0,
             bodies: Vec::new(),
+            raw_sidecars: Vec::new(),
         }
     }
 
-    /// Adds `body` unless it takes the uncompressed message `[id, [body, ...]]` past the
-    /// limit, and returns whether it was added. The first body always is.
-    fn push(&mut self, body: BlockBody) -> bool {
-        let payload_len = self.payload_len.saturating_add(body.length());
+    /// Adds `body` (and optional trailing RLP-encoded sidecars list) unless it takes the
+    /// uncompressed message `[id, [body, ...]]` past the limit, and returns whether it was added.
+    /// The first body always is.
+    fn push(&mut self, body: BlockBody, raw_sidecar: Option<ethrex_common::Bytes>) -> bool {
+        let body_len = match &raw_sidecar {
+            Some(raw) if body.withdrawals.is_some() => {
+                let inner = body
+                    .transactions
+                    .length()
+                    .saturating_add(body.ommers.length())
+                    .saturating_add(body.withdrawals.as_ref().map_or(0, |w| w.length()))
+                    .saturating_add(raw.len());
+                list_length(inner)
+            }
+            _ => body.length(),
+        };
+        let payload_len = self.payload_len.saturating_add(body_len);
         let message_len = list_length(self.id_len.saturating_add(list_length(payload_len)));
         if !self.bodies.is_empty() && message_len > BLOCK_BODIES_SOFT_RESPONSE_LIMIT {
             return false;
         }
         self.payload_len = payload_len;
         self.bodies.push(body);
+        self.raw_sidecars.push(raw_sidecar);
         true
     }
 }
@@ -404,7 +424,7 @@ impl GetBlockBodies {
         for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
             match storage.get_block_body_by_hash(*block_hash).await {
                 Ok(Some(block)) => {
-                    if !response.push(block) {
+                    if !response.push(block, None) {
                         break;
                     }
                 }
@@ -434,6 +454,18 @@ impl GetBlockBodies {
         storage: &Store,
         cancel: &CancellationToken,
     ) -> Option<Vec<BlockBody>> {
+        self.fetch_blocks_with_sidecars_sync(storage, cancel, None)
+            .map(|(bodies, _)| bodies)
+    }
+
+    /// Like [`Self::fetch_blocks_sync`], but optionally attaches chain-specific raw RLP-encoded
+    /// blob sidecars from `chain_hooks` for each post-Shanghai block body.
+    pub fn fetch_blocks_with_sidecars_sync(
+        &self,
+        storage: &Store,
+        cancel: &CancellationToken,
+        chain_hooks: Option<&dyn crate::network::P2PChainHooks>,
+    ) -> Option<(Vec<BlockBody>, Vec<Option<ethrex_common::Bytes>>)> {
         let mut response = BodiesResponse::new(self.id);
         for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
             if cancel.is_cancelled() {
@@ -441,7 +473,12 @@ impl GetBlockBodies {
             }
             match storage.get_block_body_by_hash_sync(*block_hash) {
                 Ok(Some(block)) => {
-                    if !response.push(block) {
+                    let raw_sidecar = if block.withdrawals.is_some() {
+                        chain_hooks.and_then(|h| h.encode_block_body_sidecars(*block_hash))
+                    } else {
+                        None
+                    };
+                    if !response.push(block, raw_sidecar) {
                         break;
                     }
                 }
@@ -452,11 +489,11 @@ impl GetBlockBodies {
                     error!(
                         "Error accessing DB while building block bodies response for peer: {err}"
                     );
-                    return Some(vec![]);
+                    return Some((vec![], vec![]));
                 }
             }
         }
-        Some(response.bodies)
+        Some((response.bodies, response.raw_sidecars))
     }
 }
 
@@ -494,11 +531,29 @@ pub struct BlockBodies {
     // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#protocol-messages
     pub id: u64,
     pub block_bodies: Vec<BlockBody>,
+    /// Optional raw RLP-encoded BSC blob sidecars list per body (4th RLP item on Cancun+ peers).
+    pub raw_sidecars: Vec<Option<ethrex_common::Bytes>>,
 }
 
 impl BlockBodies {
     pub fn new(id: u64, block_bodies: Vec<BlockBody>) -> Self {
-        Self { block_bodies, id }
+        Self {
+            block_bodies,
+            id,
+            raw_sidecars: Vec::new(),
+        }
+    }
+
+    pub fn with_raw_sidecars(
+        id: u64,
+        block_bodies: Vec<BlockBody>,
+        raw_sidecars: Vec<Option<ethrex_common::Bytes>>,
+    ) -> Self {
+        Self {
+            id,
+            block_bodies,
+            raw_sidecars,
+        }
     }
 }
 
@@ -507,33 +562,53 @@ impl BlockBodies {
 /// [`MAX_TRANSACTIONS_MEMORY`] are dropped: a response may have fewer bodies than were requested,
 /// and the rest are requested again. The first body may take what a valid block does. Ommers and
 /// withdrawals take at most a few times what they do in the message.
-fn decode_wire_block_body(body: &[u8]) -> Result<BlockBody, RLPDecodeError> {
+fn decode_wire_block_body(
+    body: &[u8],
+) -> Result<(BlockBody, Option<ethrex_common::Bytes>), RLPDecodeError> {
     let decoder = Decoder::new(body)?;
     let (transactions, decoder) = decoder.decode_field("transactions")?;
     let (ommers, decoder) = decoder.decode_field("ommers")?;
     let (withdrawals, decoder) = decoder.decode_optional_field();
     // BSC Cancun+ peers may append a trailing blob-sidecars list element after `withdrawals`.
-    let decoder = if withdrawals.is_some() && !decoder.is_done() {
-        let (_sidecars, decoder) = decoder.get_encoded_item_ref()?;
-        decoder
+    let (raw_sidecar, decoder) = if withdrawals.is_some() && !decoder.is_done() {
+        let (sidecars, decoder) = decoder.get_encoded_item_ref()?;
+        if sidecars.len() > MAX_RAW_SIDECARS_BYTES {
+            return Err(RLPDecodeError::Custom(format!(
+                "block body sidecars exceeded max bytes ({} > {MAX_RAW_SIDECARS_BYTES})",
+                sidecars.len()
+            )));
+        }
+        (Some(ethrex_common::Bytes::copy_from_slice(sidecars)), decoder)
     } else {
-        decoder
+        (None, decoder)
     };
     finish_exact(decoder)?;
-    Ok(BlockBody {
-        transactions,
-        ommers,
-        withdrawals,
-    })
+    Ok((
+        BlockBody {
+            transactions,
+            ommers,
+            withdrawals,
+        },
+        raw_sidecar,
+    ))
 }
 
+#[allow(clippy::type_complexity)]
 fn decode_block_bodies(
     decoder: Decoder<'_>,
-) -> Result<(Vec<BlockBody>, Decoder<'_>), RLPDecodeError> {
+) -> Result<
+    (
+        Vec<BlockBody>,
+        Vec<Option<ethrex_common::Bytes>>,
+        Decoder<'_>,
+    ),
+    RLPDecodeError,
+> {
     let (list, rest) = decoder.get_encoded_item_ref()?;
     count_bounded_rlp_items(list, "blockBodies", BLOCK_BODY_LIMIT)?;
     let mut bodies = Decoder::new(list)?;
     let mut block_bodies = Vec::new();
+    let mut raw_sidecars = Vec::new();
     let mut memory = 0usize;
     while !bodies.is_done() {
         let (body, next) = bodies.get_encoded_item_ref()?;
@@ -546,10 +621,12 @@ fn decode_block_bodies(
                 break;
             }
         }
-        block_bodies.push(decode_wire_block_body(body)?);
+        let (decoded_body, sidecar) = decode_wire_block_body(body)?;
+        block_bodies.push(decoded_body);
+        raw_sidecars.push(sidecar);
         bodies = next;
     }
-    Ok((block_bodies, rest))
+    Ok((block_bodies, raw_sidecars, rest))
 }
 
 /// `eth/68` `NewBlockHashes` (0x01): `[[blockHash_0, number_0], [blockHash_1, number_1], ...]`.
@@ -582,6 +659,9 @@ impl RLPxMessage for NewBlockHashes {
 pub struct NewBlockMessage {
     pub block: Block,
     pub total_difficulty: U256,
+    /// Optional raw RLP-encoded BSC blob sidecars list carried as the 3rd packet field
+    /// (or trailing field inside `Block`).
+    pub raw_sidecars: Option<ethrex_common::Bytes>,
 }
 
 impl RLPxMessage for NewBlockMessage {
@@ -589,10 +669,13 @@ impl RLPxMessage for NewBlockMessage {
 
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
         let mut encoded_data = Vec::new();
-        Encoder::new(&mut encoded_data)
+        let mut encoder = Encoder::new(&mut encoded_data)
             .encode_field(&self.block)
-            .encode_field(&self.total_difficulty)
-            .finish();
+            .encode_field(&self.total_difficulty);
+        if let Some(raw) = &self.raw_sidecars {
+            encoder = encoder.encode_raw(raw);
+        }
+        encoder.finish();
         let msg_data = snappy_compress(encoded_data)?;
         buf.put_slice(&msg_data);
         Ok(())
@@ -609,13 +692,36 @@ impl RLPxMessage for NewBlockMessage {
         let transactions = Vec::decode(txs_rlp)?;
         let (ommers, block_dec) = block_dec.decode_field("ommers")?;
         let (withdrawals, mut block_dec) = block_dec.decode_optional_field();
-        // Ignore optional trailing sidecars / BAL fields inside `Block` on BSC peers.
+        // Capture optional trailing sidecars field inside `Block` on BSC peers if present.
+        let mut raw_sidecars: Option<ethrex_common::Bytes> = None;
+        if withdrawals.is_some() && !block_dec.is_done() {
+            let (sidecars, next) = block_dec.get_encoded_item_ref()?;
+            if sidecars.len() > MAX_RAW_SIDECARS_BYTES {
+                return Err(RLPDecodeError::Custom(format!(
+                    "newBlock body sidecars exceeded max bytes ({} > {MAX_RAW_SIDECARS_BYTES})",
+                    sidecars.len()
+                )));
+            }
+            raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
+            block_dec = next;
+        }
         while !block_dec.is_done() {
             let (_extra, next) = block_dec.get_encoded_item_ref()?;
             block_dec = next;
         }
         let _ = block_dec.finish_unchecked();
         let (total_difficulty, mut decoder): (U256, _) = decoder.decode_field("totalDifficulty")?;
+        if !decoder.is_done() {
+            let (sidecars, next) = decoder.get_encoded_item_ref()?;
+            if sidecars.len() > MAX_RAW_SIDECARS_BYTES {
+                return Err(RLPDecodeError::Custom(format!(
+                    "newBlock sidecars exceeded max bytes ({} > {MAX_RAW_SIDECARS_BYTES})",
+                    sidecars.len()
+                )));
+            }
+            raw_sidecars = Some(ethrex_common::Bytes::copy_from_slice(sidecars));
+            decoder = next;
+        }
         while !decoder.is_done() {
             let (_extra, next) = decoder.get_encoded_item_ref()?;
             decoder = next;
@@ -631,6 +737,7 @@ impl RLPxMessage for NewBlockMessage {
                 },
             ),
             total_difficulty,
+            raw_sidecars,
         })
     }
 }
@@ -690,10 +797,34 @@ impl RLPxMessage for BlockBodies {
     const CODE: u8 = 0x06;
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
         let mut encoded_data = vec![];
-        Encoder::new(&mut encoded_data)
-            .encode_field(&self.id)
-            .encode_field(&self.block_bodies)
-            .finish();
+        if self.raw_sidecars.iter().all(Option::is_none) {
+            Encoder::new(&mut encoded_data)
+                .encode_field(&self.id)
+                .encode_field(&self.block_bodies)
+                .finish();
+        } else {
+            let mut bodies_list = Vec::new();
+            let mut list_enc = Encoder::new(&mut bodies_list);
+            for (idx, body) in self.block_bodies.iter().enumerate() {
+                let mut one_body = Vec::new();
+                let mut enc = Encoder::new(&mut one_body)
+                    .encode_field(&body.transactions)
+                    .encode_field(&body.ommers);
+                if let Some(ref withdrawals) = body.withdrawals {
+                    enc = enc.encode_field(withdrawals);
+                    if let Some(Some(raw)) = self.raw_sidecars.get(idx) {
+                        enc = enc.encode_raw(raw);
+                    }
+                }
+                enc.finish();
+                list_enc = list_enc.encode_raw(&one_body);
+            }
+            list_enc.finish();
+            Encoder::new(&mut encoded_data)
+                .encode_field(&self.id)
+                .encode_raw(&bodies_list)
+                .finish();
+        }
 
         let msg_data = snappy_compress(encoded_data)?;
         buf.put_slice(&msg_data);
@@ -704,10 +835,10 @@ impl RLPxMessage for BlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_bodies, decoder) = decode_block_bodies(decoder)?;
+        let (block_bodies, raw_sidecars, decoder) = decode_block_bodies(decoder)?;
         finish_exact(decoder)?;
 
-        Ok(Self::new(id, block_bodies))
+        Ok(Self::with_raw_sidecars(id, block_bodies, raw_sidecars))
     }
 }
 

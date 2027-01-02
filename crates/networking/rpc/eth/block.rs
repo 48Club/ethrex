@@ -563,7 +563,12 @@ impl RpcHandler for GetRawReceipts {
 }
 
 impl RpcHandler for BlockNumberRequest {
-    fn parse(_params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        if params.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(RpcErr::BadParams(
+                "too many arguments, want at most 0".to_owned(),
+            ));
+        }
         Ok(Self {})
     }
 
@@ -588,7 +593,12 @@ impl TypedRpcHandler for BlockNumberRequest {
 }
 
 impl RpcHandler for GetBlobBaseFee {
-    fn parse(_params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        if params.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(RpcErr::BadParams(
+                "too many arguments, want at most 0".to_owned(),
+            ));
+        }
         Ok(Self {})
     }
 

@@ -19,7 +19,7 @@ pub fn listening(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, Rpc
 
 pub async fn peer_count(_req: &RpcRequest, mut context: RpcApiContext) -> Result<Value, RpcErr> {
     let Some(peer_handler) = &mut context.peer_handler else {
-        return Err(RpcErr::Internal("Peer handler not initialized".to_string()));
+        return Ok(json!("0x0"));
     };
     let total_peers = peer_handler
         .count_total_peers()

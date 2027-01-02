@@ -120,6 +120,23 @@ pub trait P2PChainHooks: fmt::Debug + Send + Sync {
         _msg: NewBlockHashes,
     ) {
     }
+
+    /// Validates and optionally persists chain-specific blob sidecars received in an `eth/68`
+    /// `BlockBodies` response immediately after the body itself validates against `header`.
+    fn validate_and_store_block_body_sidecars(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+        _body: &ethrex_common::types::BlockBody,
+        _raw_sidecars: Option<&[u8]>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Returns the RLP-encoded chain-specific blob sidecars list to attach to an outbound
+    /// `eth/68` `BlockBodies` entry for `block_hash`, if any.
+    fn encode_block_body_sidecars(&self, _block_hash: H256) -> Option<ethrex_common::Bytes> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -621,11 +638,18 @@ pub(crate) async fn serve_p2p_requests(context: P2PContext) {
         }
     };
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
-            Ok(result) => result,
-            Err(e) => {
-                error!("Error receiving data from tcp socket {tcp_addr}: {e}. Stopping p2p server");
+        let (stream, peer_addr) = tokio::select! {
+            biased;
+            _ = context.shutdown.cancelled() => {
+                info!("Stopping RLPx TCP listener on shutdown");
                 return;
+            }
+            res = listener.accept() => match res {
+                Ok(result) => result,
+                Err(e) => {
+                    error!("Error receiving data from tcp socket {tcp_addr}: {e}. Stopping p2p server");
+                    return;
+                }
             }
         };
 

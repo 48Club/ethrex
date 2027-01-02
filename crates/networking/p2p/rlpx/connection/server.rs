@@ -2743,11 +2743,12 @@ async fn handle_incoming_message(
         Message::GetBlockBodies(msg_data) if peer_supports_eth => {
             let storage = state.storage.clone();
             let id = msg_data.id;
-            let block_bodies = state
+            let chain_hooks = state.chain_hooks.clone();
+            let (block_bodies, raw_sidecars) = state
                 .eth_serving_limiter
                 .run_blocking(&state.connection_closed, move |cancel| {
                     msg_data
-                        .fetch_blocks_sync(&storage, cancel)
+                        .fetch_blocks_with_sidecars_sync(&storage, cancel, chain_hooks.as_deref())
                         .ok_or(BlockingRunError::<StoreError>::Cancelled)
                 })
                 .await
@@ -2757,7 +2758,11 @@ async fn handle_incoming_message(
             }
             send(
                 state,
-                Message::BlockBodies(BlockBodies { id, block_bodies }),
+                Message::BlockBodies(BlockBodies::with_raw_sidecars(
+                    id,
+                    block_bodies,
+                    raw_sidecars,
+                )),
             )
             .await?;
         }

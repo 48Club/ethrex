@@ -69,6 +69,9 @@ pub struct PeerHandler {
     /// Adaptive throughput- and latency-ranked peer scheduler shared across all snap sync
     /// phases and handler clones.
     pub snap_scheduler: Arc<SnapPeerScheduler>,
+    /// Shared optional downstream chain P2P hooks (used to validate BSC blob sidecars on
+    /// incoming `BlockBodies` responses).
+    pub chain_hooks: Arc<std::sync::RwLock<Option<Arc<dyn crate::network::P2PChainHooks>>>>,
 }
 
 pub enum BlockRequestOrder {
@@ -229,7 +232,17 @@ impl PeerHandler {
             latest_fcu_head: Arc::new(tokio::sync::Mutex::new(H256::zero())),
             shared_sync_target: Arc::new(std::sync::OnceLock::new()),
             snap_scheduler: Arc::new(SnapPeerScheduler::new()),
+            chain_hooks: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Attaches a shared `P2PChainHooks` slot (typically `p2p_context.chain_hooks.clone()`).
+    pub fn with_shared_chain_hooks(
+        mut self,
+        chain_hooks: Arc<std::sync::RwLock<Option<Arc<dyn crate::network::P2PChainHooks>>>>,
+    ) -> Self {
+        self.chain_hooks = chain_hooks;
+        self
     }
 
     /// Select the highest-ranked eligible snap peer using [`SnapPeerScheduler`],
@@ -858,10 +871,12 @@ impl PeerHandler {
     /// Returns the block bodies or None if:
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - The requested peer did not return a valid response in the given time limit
+    #[allow(clippy::type_complexity)]
     async fn request_block_bodies_inner(
         &mut self,
         block_hashes: &[H256],
-    ) -> Result<Option<(Vec<BlockBody>, H256)>, PeerHandlerError> {
+    ) -> Result<Option<(Vec<BlockBody>, Vec<Option<ethrex_common::Bytes>>, H256)>, PeerHandlerError>
+    {
         let block_hashes_len = block_hashes.len();
         let request_id = rand::random();
         let request = RLPxMessage::GetBlockBodies(GetBlockBodies {
@@ -878,6 +893,7 @@ impl PeerHandler {
                 if let Ok(RLPxMessage::BlockBodies(BlockBodies {
                     id: _,
                     block_bodies,
+                    raw_sidecars,
                 })) = response
                 {
                     if block_bodies.len() > block_hashes_len {
@@ -896,7 +912,7 @@ impl PeerHandler {
                     if !block_bodies.is_empty() {
                         // Success is recorded by the caller, once the bodies have
                         // actually been validated against their headers.
-                        return Ok(Some((block_bodies, peer_id)));
+                        return Ok(Some((block_bodies, raw_sidecars, peer_id)));
                     }
                 }
                 // An empty response is spec-conformant for a peer that holds none of
@@ -926,11 +942,12 @@ impl PeerHandler {
         let block_hashes: Vec<H256> = block_headers.iter().map(|h| h.hash()).collect();
 
         for _ in 0..REQUEST_RETRY_ATTEMPTS {
-            let Some((block_bodies, peer_id)) =
+            let Some((block_bodies, raw_sidecars, peer_id)) =
                 self.request_block_bodies_inner(&block_hashes).await?
             else {
                 continue; // Retry on empty response
             };
+            let chain_hooks = self.chain_hooks.read().ok().and_then(|g| g.clone());
             // Keep the longest leading run of bodies that validates against its
             // header, and stop at the first that doesn't.
             //
@@ -943,6 +960,7 @@ impl PeerHandler {
             // made it up, and that still earns a critical failure.
             let mut valid_upto = 0usize;
             let mut mismatch = None;
+            let mut sidecar_error = None;
             for (idx, body) in block_bodies.iter().enumerate() {
                 if let Err(err) =
                     validate_historical_block_body(&block_headers[idx], body, &NativeCrypto)
@@ -950,7 +968,29 @@ impl PeerHandler {
                     mismatch = Some((idx, err));
                     break;
                 }
+                if let Some(hooks) = &chain_hooks {
+                    let raw_sc = raw_sidecars.get(idx).and_then(|s| s.as_deref());
+                    if let Err(err) = hooks.validate_and_store_block_body_sidecars(
+                        &block_headers[idx],
+                        body,
+                        raw_sc,
+                    ) {
+                        sidecar_error = Some((idx, err));
+                        break;
+                    }
+                }
                 valid_upto = idx + 1;
+            }
+
+            if let Some((idx, err)) = &sidecar_error {
+                debug!(
+                    %peer_id,
+                    err = %err,
+                    block_number = block_headers[*idx].number,
+                    bodies_kept = valid_upto,
+                    "Block body blob sidecars failed validation, penalizing peer"
+                );
+                self.peer_table.record_failure(peer_id)?;
             }
 
             if let Some((idx, err)) = &mismatch {
@@ -988,7 +1028,7 @@ impl PeerHandler {
             // Nothing usable. A fabricated body was already charged above; anything
             // else (e.g. a peer whose whole response was for other blocks) gets a
             // soft penalty before re-rolling onto another peer.
-            if mismatch.is_none() {
+            if mismatch.is_none() && sidecar_error.is_none() {
                 self.peer_table.record_failure(peer_id)?;
             }
         }
